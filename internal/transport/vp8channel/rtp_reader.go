@@ -90,6 +90,13 @@ func (b *reorderBuffer) push(pkt *rtp.Packet, deliver func(*rtp.Packet)) {
 		b.started = true
 		b.nextSeq = pkt.SequenceNumber
 	}
+	// ai-generated: deliver an already ordered stream without cloning or map work.
+	if pkt.SequenceNumber == b.nextSeq && len(b.pkts) == 0 {
+		b.nextSeq++
+		b.gapSince = time.Time{}
+		deliver(pkt)
+		return
+	}
 	// Drop packets older than our current position: already delivered, or
 	// skipped past as lost.
 	if seqLess(pkt.SequenceNumber, b.nextSeq) {

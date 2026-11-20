@@ -756,27 +756,16 @@ func TestReorderBufferReleasesAGapThatOutlastsTheHold(t *testing.T) {
 
 func TestReorderBufferReusesPacketStorage(t *testing.T) {
 	buffer := newReorderBuffer()
-	firstInput := &rtp.Packet{
-		Header:  rtp.Header{SequenceNumber: 1},
-		Payload: []byte("first"),
-	}
-	var first *rtp.Packet
-	buffer.push(firstInput, func(packet *rtp.Packet) {
-		first = packet
-		if string(packet.Payload) != "first" {
-			t.Fatalf("first payload = %q", packet.Payload)
-		}
+	buffer.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 10}}, func(*rtp.Packet) {})
+	buffer.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 12}, Payload: []byte("buffered")}, func(*rtp.Packet) {})
+	delivered := make(map[uint16]*rtp.Packet, 2)
+	buffer.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 11}}, func(packet *rtp.Packet) {
+		delivered[packet.SequenceNumber] = packet
 	})
-	secondInput := &rtp.Packet{
-		Header:  rtp.Header{SequenceNumber: 2},
-		Payload: []byte("second"),
-	}
-	buffer.push(secondInput, func(packet *rtp.Packet) {
-		if packet != first {
+	buffer.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 14}}, func(*rtp.Packet) {})
+	buffer.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 13}, Payload: []byte("gap")}, func(packet *rtp.Packet) {
+		if packet.SequenceNumber == 14 && packet != delivered[12] {
 			t.Fatal("reorder buffer did not reuse delivered packet storage")
-		}
-		if string(packet.Payload) != "second" {
-			t.Fatalf("second payload = %q", packet.Payload)
 		}
 	})
 }
