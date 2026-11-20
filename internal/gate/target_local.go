@@ -348,6 +348,8 @@ func (t *LocalTarget) Open(ctx context.Context, p Pair, dir string, opt OpenOpti
 	}
 	stop := func() { srv.stop(filepath.Join(dir, serverLogName), secrets) }
 	ep.ServerLog = srv.log // ai-generated: this line (olcrtc#26)
+	// ai-generated: expose the child PID for resource sampling.
+	ep.ServerPID = srv.pid
 	if err := waitForLine(srv.log, linkedLine, t.linkWait, srv.exited); err != nil {
 		tail := clip(Scrub(lastLine(srv.log), secrets...))
 		stop()
@@ -522,6 +524,7 @@ func RenderServerConfig(ep Endpoint, token string) string {
 type server struct {
 	dir    string
 	log    string
+	pid    int
 	cancel context.CancelFunc
 	exited chan struct{}
 	once   sync.Once
@@ -554,7 +557,8 @@ func startServer(ctx context.Context, binary, work, cfg string, opt OpenOptions)
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("start server: %w", err)
 	}
-	s := &server{dir: dir, log: logPath, cancel: cancel, exited: make(chan struct{})}
+	// ai-generated: retain the child PID for gate resource sampling.
+	s := &server{dir: dir, log: logPath, pid: cmd.Process.Pid, cancel: cancel, exited: make(chan struct{})}
 	go func() {
 		_ = cmd.Wait()
 		close(s.exited)

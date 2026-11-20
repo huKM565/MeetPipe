@@ -138,6 +138,7 @@ func runS2(ctx context.Context, env *Env) (Metrics, error) {
 		return Pull(ctx, env.HTTP, env.Load.Big, env.Load.BigBytes)
 	})
 	m := onTopMetrics(top)
+	m[metricPayloadBytes] = float64(out.Bytes)
 	m[MetricPullOK], m[MetricPullTotal] = float64(out.OK), float64(out.Total)
 	m[MetricThroughputDownBps] = bps(out.Bytes, out.Took)
 	return m, nil
@@ -153,6 +154,7 @@ func runS3(ctx context.Context, env *Env) (Metrics, error) {
 		return pushBytes, nil
 	})
 	m := onTopMetrics(top)
+	m[metricPayloadBytes] = float64(out.Bytes)
 	m[MetricPushOK], m[MetricPushTotal] = float64(out.OK), float64(out.Total)
 	m[MetricThroughputUpBps] = bps(out.Bytes, out.Took)
 	return m, nil

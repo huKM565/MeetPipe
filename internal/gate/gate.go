@@ -56,6 +56,9 @@ type Endpoint struct {
 	// cell names its relay drops against (LogMark); zero when unknown.
 	// ai-generated: this field (the streaming reader).
 	ServerJoined time.Time
+	// ServerPID is the local child server process; zero for a link target.
+	// ai-generated: this field (server resource metrics).
+	ServerPID int
 }
 
 // DTLSProfile reads a run's dtls.profile the way the engine does: empty and

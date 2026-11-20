@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/openlibrecommunity/olcrtc/internal/engine/builtin"
+	"github.com/openlibrecommunity/olcrtc/internal/procstats"
 )
 
 // ai-generated: the whole file (the runner: the plan walked pair by pair,
@@ -328,7 +329,18 @@ func runCell(ctx context.Context, o Options, env *Env, s Scenario) error {
 	// ai-generated: where the server log stands as the cell begins; a failed
 	// cell reads the log from here (the streaming reader).
 	at := markLog(env.Endpoint)
+	// ai-generated: sample server resources only during the two load cells.
+	var serverMetrics *serverMetricSampler
+	if s.ID == "S2" || s.ID == "S3" {
+		serverMetrics = startServerMetricSampler(env.Endpoint.ServerPID, time.Second, procstats.Read)
+	}
 	m, failures, took := RunCell(ctx, env, s)
+	if serverMetrics != nil {
+		serverMetrics.Stop()
+		for key, value := range serverMetrics.Metrics(int64(m[metricPayloadBytes])) {
+			m[key] = value
+		}
+	}
 	// ai-generated: the relay's own doing, named next to the cell's failures
 	// (olcrtc#26). It judges nothing; it says who ended the session.
 	end := time.Now()
