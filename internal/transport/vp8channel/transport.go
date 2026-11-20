@@ -165,6 +165,9 @@ type streamTransport struct {
 	// Both are plain KCP planes with independent epochs and queues.
 	data    *kcpPlane
 	control *kcpPlane
+	// dataDiag is the single-peer lane's atomic diagnostics snapshot.
+	// ai-generated: read-only diagnostics (server performance).
+	dataDiag laneDiagnostics
 	// datagram is the lossy lane: whole frames the writer sends as they are,
 	// bypassing KCP, after control and before bulk data (see datagram.go).
 	datagram chan []byte

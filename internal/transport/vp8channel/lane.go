@@ -79,6 +79,9 @@ type dataLane struct {
 	window func(segments int)
 	// name tells the lane apart in the log.
 	name string
+	// diag is written only by the writer and read through atomics by stats.
+	// ai-generated: read-only diagnostics (server performance).
+	diag *laneDiagnostics
 
 	pending  *packetBuffer
 	batchBuf []byte
@@ -143,6 +146,7 @@ func (l *dataLane) flush(p *streamTransport, write func([]byte) bool) bool {
 				l.name, int(share*100), int(l.pace.rate)>>10)
 		}
 	}
+	l.publishDiagnostics()
 	return sent || acked
 }
 
@@ -442,4 +446,21 @@ func answers(packet []byte) bool {
 	}
 	cmd := packet[kcpCmdOff]
 	return cmd == kcp.IKCP_CMD_ACK || cmd == kcp.IKCP_CMD_WINS
+}
+
+// ai-generated: publishes queue and pacing values without allocations or shared field reads.
+func (l *dataLane) publishDiagnostics() {
+	if l.diag == nil {
+		return
+	}
+	queued := len(l.out)
+	if l.pending != nil {
+		queued++
+	}
+	l.diag.Queued.Store(uint64(queued)) //nolint:gosec // queue length is non-negative
+	if l.pace.rate > 0 {
+		l.diag.Pacing.Store(uint64(l.pace.rate)) //nolint:gosec // positive pacing rate
+		return
+	}
+	l.diag.Pacing.Store(0)
 }

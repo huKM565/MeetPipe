@@ -39,6 +39,7 @@ func newWriterState(p *streamTransport) *writerState {
 		keyframeGap:         max(int(keyframeRequestGap/p.frameInterval), 1),
 		data: dataLane{
 			out: p.data.out, acks: p.data.acks, conn: p.dataConn, window: p.dataWindow, name: "data",
+			diag: &p.dataDiag,
 		},
 	}
 }

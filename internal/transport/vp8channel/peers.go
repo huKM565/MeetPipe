@@ -51,6 +51,9 @@ type peerSession struct {
 	epoch uint32
 	data  *kcpRuntime
 	out   chan *packetBuffer
+	// diag lives as long as the peer and is read only after table publication.
+	// ai-generated: read-only diagnostics (server performance).
+	diag laneDiagnostics
 	// done stops the writer pump. The queue itself is deliberately never
 	// closed: kcp-go keeps a postProcess goroutine draining its transmit
 	// queue after UDPSession.Close returns, so it can still be parked in
@@ -398,6 +401,7 @@ func (p *streamTransport) peerSessionFor(epoch uint32) *peerSession {
 		conn:   func() *kcpConn { return data.conn },
 		window: func(segments int) { data.sess.SetWindowSize(segments, 0) },
 		name:   "peer " + peerID,
+		diag:   &sess.diag,
 	}, sess.done)
 
 	return sess

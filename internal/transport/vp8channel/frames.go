@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	kcp "github.com/xtaci/kcp-go/v5"
 )
@@ -108,6 +109,10 @@ type deliveryTrack struct {
 	clock     stampClock
 	buckets   [32]deliveryBucket
 	newestAck int64 // the bucket of the newest push acknowledged, zero for none
+	// pushesTotal and acksTotal feed read-only delivery ratio diagnostics.
+	// ai-generated: atomic counters (server performance).
+	pushesTotal atomic.Uint64
+	acksTotal   atomic.Uint64
 }
 
 // deliveryBucket is one bucket of the count; id is the unwrapped timestamp
@@ -137,6 +142,13 @@ func (t *deliveryTrack) count(ts uint32, pushes, acks, frames int) int64 {
 	b.pushes += pushes
 	b.acks += acks
 	b.frames += frames
+	// ai-generated: cumulative counters for the diagnostics ratio.
+	if pushes > 0 {
+		t.pushesTotal.Add(uint64(pushes))
+	}
+	if acks > 0 {
+		t.acksTotal.Add(uint64(acks))
+	}
 	return id
 }
 
