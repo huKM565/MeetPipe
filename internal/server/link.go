@@ -26,10 +26,13 @@ func (s *Server) bringUpLink(ctx context.Context, cfg Config, cancel context.Can
 	if err != nil {
 		return fmt.Errorf("failed to create transport: %w", err)
 	}
+	// ai-generated: synchronize transport publication with the stats reader.
+	s.sessMu.Lock()
 	s.ln = ln
 	if peerLn, ok := ln.(transport.PeerTransport); ok && peerLn.SupportsPeerRouting() {
 		s.peerLn = peerLn
 	}
+	s.sessMu.Unlock()
 	ln.SetEndedCallback(func(reason string) {
 		logger.Infof("Server link reported conference end: %s", reason)
 		s.setLinkState(LinkDown)

@@ -269,7 +269,7 @@ func Run(ctx context.Context, cfg Config) error {
 func (s *Server) serveStats(ctx context.Context, addr string) {
 	statsSrv := &http.Server{
 		Addr:              addr,
-		Handler:           statsHTTPHandler(s.meter.statsHandler(s.LinkState), addr),
+		Handler:           statsHTTPHandler(s.meter.statsHandler(s.LinkState, s.diagnostics), addr),
 		ReadHeaderTimeout: statsReadHeaderTimeout,
 	}
 	go func() {

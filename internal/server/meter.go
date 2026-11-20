@@ -94,15 +94,15 @@ type StatsDirection struct {
 	Down uint64 `json:"down"`
 }
 
-// StatsBody is the /stats response: what the carrier session is doing, then
-// per-key totals plus a grand total.
+// StatsBody is the /stats response: carrier state, totals and diagnostics.
 type StatsBody struct {
 	// Link says whether the server is joined to its room (see LinkState).
 	// It was added beside the totals rather than inside them so a parser
 	// that only knows the totals keeps working.
-	Link  LinkState                 `json:"link"`
-	Keys  map[string]StatsDirection `json:"keys"`
-	Total StatsDirection            `json:"total"`
+	Link        LinkState                 `json:"link"`
+	Keys        map[string]StatsDirection `json:"keys"`
+	Total       StatsDirection            `json:"total"`
+	Diagnostics ServerDiagnostics         `json:"diagnostics"`
 }
 
 // snapshot copies the current counters for serialization.
@@ -118,16 +118,19 @@ func (m *meter) snapshot() StatsBody {
 	return resp
 }
 
-// statsHandler serves GET /stats with the current snapshot as JSON. link is
-// read per request - the carrier state at the moment the agent asked, not at
-// the moment the listener was bound - and must not be nil.
+// statsHandler serves GET /stats with the current snapshot as JSON. link and
+// diagnostics are read per request; a nil diagnostics function means zero values.
 //
-// ai-generated: the link parameter and the StatsBody field it fills.
-func (m *meter) statsHandler(link func() LinkState) http.Handler {
+// ai-generated: the link and diagnostics parameters and the StatsBody fields they fill.
+func (m *meter) statsHandler(link func() LinkState, diagnostics func() ServerDiagnostics) http.Handler {
+	if diagnostics == nil {
+		diagnostics = func() ServerDiagnostics { return ServerDiagnostics{} }
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/stats", func(w http.ResponseWriter, _ *http.Request) {
 		body := m.snapshot()
 		body.Link = link()
+		body.Diagnostics = diagnostics()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(body)
 	})

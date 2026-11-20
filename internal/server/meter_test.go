@@ -49,7 +49,7 @@ func TestStatsHandlerServesContractJSON(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/stats", http.NoBody)
-	m.statsHandler(func() LinkState { return LinkUp }).ServeHTTP(rec, req)
+	m.statsHandler(func() LinkState { return LinkUp }, nil).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d", rec.Code)
@@ -78,7 +78,7 @@ func TestStatsHandlerReportsTheLinkState(t *testing.T) {
 
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/stats", http.NoBody)
-			m.statsHandler(func() LinkState { return state }).ServeHTTP(rec, req)
+			m.statsHandler(func() LinkState { return state }, nil).ServeHTTP(rec, req)
 
 			var body StatsBody
 			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
@@ -101,8 +101,8 @@ func TestStatsHandlerReportsTheLinkState(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
 				t.Fatalf("bad json: %v (%s)", err, rec.Body.String())
 			}
-			if len(raw) != 3 || raw["keys"] == nil || raw["total"] == nil {
-				t.Fatalf("the /stats object is no longer {link, keys, total}: %s", rec.Body.String())
+			if len(raw) != 4 || raw["keys"] == nil || raw["total"] == nil || raw["diagnostics"] == nil {
+				t.Fatalf("the /stats object is no longer {link, keys, total, diagnostics}: %s", rec.Body.String())
 			}
 			if got := string(raw["link"]); got != strconv.Quote(string(state)) {
 				t.Fatalf("link = %s, want %s", got, strconv.Quote(string(state)))
