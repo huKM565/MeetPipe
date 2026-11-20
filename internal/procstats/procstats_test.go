@@ -17,6 +17,8 @@ func TestParseLinuxProcStat(t *testing.T) {
 		"123 (short) S 1 2\n",
 		"123 (bad) S 1 2 3 4 5 6 7 8 9 10 nope 30 20\n",
 		"123 (bad) S 1 2 3 4 5 6 7 8 9 10 140 nope 20\n",
+		"123 (overflow) S 1 2 3 4 5 6 7 8 9 10 18446744073709551615 30 20\n",
+		"123 (overflow sum) S 1 2 3 4 5 6 7 8 9 10 18446744073709551614 30 20\n",
 		"123 missing terminator 140 30\n",
 	} {
 		if cpu, ok := parseLinuxProcStat([]byte(raw)); ok {

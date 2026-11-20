@@ -52,10 +52,15 @@ func parseLinuxProcStat(raw []byte) (time.Duration, bool) {
 		return 0, false
 	}
 	stime, err := strconv.ParseUint(fields[12], 10, 64)
-	if err != nil {
+	if err != nil || utime > ^uint64(0)-stime {
 		return 0, false
 	}
-	return time.Duration(utime+stime) * time.Second / linuxClockTick, true
+	ticks := utime + stime
+	const maxTicks = uint64((1<<63 - 1) / int64(time.Second/linuxClockTick))
+	if ticks > maxTicks {
+		return 0, false
+	}
+	return time.Duration(ticks) * (time.Second / linuxClockTick), true
 }
 
 // ai-generated: parses the resident page count from statm.

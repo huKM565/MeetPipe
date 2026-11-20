@@ -457,9 +457,9 @@ func (l *dataLane) publishDiagnostics() {
 	if l.pending != nil {
 		queued++
 	}
-	l.diag.Queued.Store(uint64(queued)) //nolint:gosec // queue length is non-negative
+	l.diag.Queued.Store(uint64(queued))
 	if l.pace.rate > 0 {
-		l.diag.Pacing.Store(uint64(l.pace.rate)) //nolint:gosec // positive pacing rate
+		l.diag.Pacing.Store(uint64(l.pace.rate))
 		return
 	}
 	l.diag.Pacing.Store(0)

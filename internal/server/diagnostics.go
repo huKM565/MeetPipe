@@ -9,6 +9,8 @@ import (
 )
 
 // ServerDiagnostics is the additive diagnostics object in the stats response.
+//
+//nolint:revive // the public stats contract explicitly names this type ServerDiagnostics.
 type ServerDiagnostics struct {
 	Peers      int                   `json:"peers"`
 	Goroutines int                   `json:"goroutines"`

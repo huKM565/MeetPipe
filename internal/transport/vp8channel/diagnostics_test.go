@@ -41,7 +41,7 @@ func TestVP8DiagnosticsReadsLiveAndReleasedPeers(t *testing.T) {
 }
 
 // ai-generated: checks that diagnostics and writer teardown are race-free.
-func TestVP8DiagnosticsConcurrentWithPeerWriter(t *testing.T) {
+func TestVP8DiagnosticsConcurrentWithPeerWriter(_ *testing.T) {
 	sess := newPeerSession(1, &kcpRuntime{conn: &kcpConn{}}, make(chan *packetBuffer, 1))
 	p := &streamTransport{
 		closeCh: make(chan struct{}), frameInterval: time.Millisecond, batchSize: 1, sendWindow: 1,
@@ -78,5 +78,15 @@ func TestVP8DiagnosticsDeliveredRatioUnknownAndZero(t *testing.T) {
 	ratio := p.Diagnostics().DeliveredRatio
 	if ratio == nil || *ratio != 0 {
 		t.Fatalf("ratio with no acknowledgements=%v, want measured zero", ratio)
+	}
+}
+
+// ai-generated: checks that a corrupt atomic queue gauge cannot overflow the JSON integer type.
+func TestVP8DiagnosticsQueueOverflowClamps(t *testing.T) {
+	p := &streamTransport{}
+	p.dataDiag.Queued.Store(^uint64(0))
+	snapshot := p.Diagnostics()
+	if snapshot.OutboundQueuePackets != int(^uint(0)>>1) {
+		t.Fatalf("queue=%d, want max int %d", snapshot.OutboundQueuePackets, int(^uint(0)>>1))
 	}
 }

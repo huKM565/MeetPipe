@@ -32,7 +32,13 @@ func (p *streamTransport) Diagnostics() diagnostics.Snapshot {
 func readLaneDiagnostics(diag *laneDiagnostics, conn *kcpConn) diagnostics.Snapshot {
 	out := diagnostics.Snapshot{}
 	if diag != nil {
-		out.OutboundQueuePackets = int(diag.Queued.Load())
+		queued := diag.Queued.Load()
+		maxInt := int(^uint(0) >> 1)
+		if queued > uint64(maxInt) {
+			out.OutboundQueuePackets = maxInt
+		} else {
+			out.OutboundQueuePackets = int(queued) //nolint:gosec // clamped to max int immediately above
+		}
 		out.PacingBytesPerSecond = diag.Pacing.Load()
 	}
 	if conn != nil {
