@@ -87,7 +87,7 @@ Ready-made examples:
 | `failover.max_cycles` | how many full passes over the profiles to do; `0` = infinite |
 | `data` | optional: directory holding `names`/`surnames` files that override the built-in display-name dictionaries. Resolved relative to the YAML file |
 | `debug` | verbose logging |
-| `stats.listen` | loopback address serving `GET /stats` with per-key byte totals, e.g. `127.0.0.1:9464`; empty disables |
+| `stats.listen` | address serving `GET /stats` with per-key byte totals, e.g. `127.0.0.1:9464`; on a loopback IP it also serves the standard pprof handlers under `/debug/pprof/`, while other addresses return 404 for pprof and log one warning; empty disables |
 | `egress.allow` | server only: one exact `IP:port` that TCP and UDP may reach despite the private-address policy, for a dedicated loopback core; empty keeps every such target blocked |
 | `access_log` | server only: a FIFO the server writes an access line to for every stream it opens and every new UDP destination of a session (see [Access lines](#access-lines)). Resolved relative to the YAML file; empty, the default, writes nothing |
 
