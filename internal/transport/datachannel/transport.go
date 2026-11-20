@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/openlibrecommunity/olcrtc/internal/diagnostics"
 	"github.com/openlibrecommunity/olcrtc/internal/engine"
 	"github.com/openlibrecommunity/olcrtc/internal/transport"
 	"github.com/openlibrecommunity/olcrtc/internal/transport/common"
@@ -214,4 +215,13 @@ func (p *streamTransport) Features() transport.Features {
 	return p.shaper.Features(transport.Features{
 		MaxPayloadSize: defaultMaxPayloadSize, Datagram: datagram, WriteInterval: writeInterval,
 	})
+}
+
+// ai-generated: forwards aggregate engine diagnostics when the engine provides them.
+func (p *streamTransport) Diagnostics() diagnostics.Snapshot {
+	provider, ok := p.session.(diagnostics.Provider)
+	if !ok {
+		return diagnostics.Snapshot{}
+	}
+	return provider.Diagnostics()
 }

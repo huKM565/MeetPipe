@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openlibrecommunity/olcrtc/internal/diagnostics"
 	"github.com/openlibrecommunity/olcrtc/internal/engine"
 	enginebuiltin "github.com/openlibrecommunity/olcrtc/internal/engine/builtin"
 	"github.com/openlibrecommunity/olcrtc/internal/transport"
@@ -305,5 +306,28 @@ func TestASendHeldForOnePeerDoesNotHoldAnother(t *testing.T) {
 	close(sess.release)
 	if err := <-held; err != nil {
 		t.Fatalf("SendTo(slow) error = %v", err)
+	}
+}
+
+type diagnosticsStubSession struct {
+	*stubSession
+	snapshot diagnostics.Snapshot
+}
+
+// ai-generated: returns the stub engine's diagnostic snapshot.
+func (s *diagnosticsStubSession) Diagnostics() diagnostics.Snapshot {
+	return s.snapshot
+}
+
+// ai-generated: checks datachannel diagnostics forwarding and the no-provider zero value.
+func TestDataChannelForwardsDiagnostics(t *testing.T) {
+	want := diagnostics.Snapshot{BacklogBytes: 123, RelayInFlightBytes: 456}
+	tr := &streamTransport{session: &diagnosticsStubSession{stubSession: &stubSession{}, snapshot: want}}
+	if got := tr.Diagnostics(); got != want {
+		t.Fatalf("Diagnostics()=%+v, want %+v", got, want)
+	}
+	without := &streamTransport{session: &stubSession{}}
+	if got := without.Diagnostics(); got != (diagnostics.Snapshot{}) {
+		t.Fatalf("Diagnostics() without provider=%+v, want zero", got)
 	}
 }
