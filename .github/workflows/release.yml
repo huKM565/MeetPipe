@@ -1,0 +1,38 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.5"
+          cache-dependency-path: go.sum
+      - name: Build MeetPipe (olcrtc)
+        run: |
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            GOOS=linux GOARCH=$arch CGO_ENABLED=0 GOTOOLCHAIN=local \
+              go build -trimpath -ldflags "-s -w" -o dist/olcrtc-linux-$arch ./cmd/olcrtc
+          done
+      - name: Fetch Xray
+        run: |
+          for zip in Xray-linux-64.zip Xray-linux-arm64-v8a.zip; do
+            curl -fSL -o "dist/$zip" "https://github.com/XTLS/Xray-core/releases/latest/download/$zip"
+            expected=$(curl -fsSL "https://github.com/XTLS/Xray-core/releases/latest/download/$zip.dgst" | awk -F'= ' '/^SHA2-256=/ { print $2 }')
+            printf '%s  dist/%s\n' "$expected" "$zip" | sha256sum --check
+          done
+      - name: Checksums
+        run: cd dist && sha256sum olcrtc-linux-amd64 olcrtc-linux-arm64 Xray-linux-64.zip Xray-linux-arm64-v8a.zip > SHA256SUMS.txt
+      - name: Publish release
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --latest
+        env:
+          GH_TOKEN: ${{ github.token }}
