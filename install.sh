@@ -1,5 +1,5 @@
 #!/bin/bash
-# olcRTC one-click install. Run a server or a client, built and started in a
+# MeetPipe one-click install. Run a server or a client, built and started in a
 # Podman container. Works both cloned (./install.sh) and piped
 # (curl -fsSL .../install.sh | bash).
 
@@ -17,17 +17,15 @@ if [ ! -t 0 ]; then
         exit 1
     fi
     tmp=$(mktemp -t olcrtc-install.XXXXXX)
-    curl -fsSL https://raw.githubusercontent.com/ghostlane-project/olcrtc/proofkit/install.sh -o "$tmp"
+    curl -fsSL https://raw.githubusercontent.com/huKM565/MeetPipe/main/install.sh -o "$tmp"
     chmod +x "$tmp"
     exec bash "$tmp" "$@" < /dev/tty
 fi
 
-echo "t.me/openlibrecommunity"
-
 RUN_ID=$(tr -dc 'a-z0-9' </dev/urandom | head -c 8)
 IMAGE_NAME="docker.io/library/golang:1.26-alpine3.22"
-REPO_URL="https://github.com/ghostlane-project/olcrtc.git"
-BRANCH="proofkit"
+REPO_URL="https://github.com/huKM565/MeetPipe.git"
+BRANCH="main"
 NO_CACHE=0
 
 while [[ $# -gt 0 ]]; do
@@ -46,10 +44,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-echo "=== OlcRTC Install ==="
+echo "=== MeetPipe Install ==="
 echo ""
 echo "[*] Using branch: $BRANCH"
-echo "[*] ProofKit fork: multi-key, per-key stats, UDP relay"
+echo "[*] Source: $REPO_URL"
 echo ""
 
 install_pkg() {
@@ -185,7 +183,7 @@ if [ "$PROVIDER" = "jitsi" ]; then
     JITSI_HOSTS=()
     while IFS= read -r host; do
         [ -n "$host" ] && JITSI_HOSTS+=("$host")
-    done < <(curl -fsSL "https://raw.githubusercontent.com/openlibrecommunity/olcrtc/master/docs/jitsi.instances.yaml" 2>/dev/null | sed -n 's/^  - //p')
+    done < <(curl -fsSL "https://raw.githubusercontent.com/huKM565/MeetPipe/main/docs/jitsi.instances.yaml" 2>/dev/null | sed -n 's/^  - //p')
 
     if [ ${#JITSI_HOSTS[@]} -eq 0 ]; then
         echo "[!] Error pull docs/jitsi.instances.yaml, enter manualy."
@@ -460,7 +458,7 @@ git clone --depth 1 --recurse-submodules --branch "$BRANCH" "$REPO_URL" "$WORK_D
 echo "[*] Pulling Go image..."
 podman pull "$IMAGE_NAME"
 
-echo "[*] Building OlcRTC..."
+echo "[*] Building MeetPipe..."
 podman run --rm \
     --network host \
     -v "$WORK_DIR":/app:Z \
