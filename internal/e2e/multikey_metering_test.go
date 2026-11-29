@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"testing"
 	"time"
@@ -53,12 +54,22 @@ func TestMultiKeySecondRingKeyMetersFullStack(t *testing.T) {
 	if !tunnel.ready {
 		t.Fatal("client holding the second ring key never became ready")
 	}
-	sent := 0
-	for range 4 {
-		sent += echoOnce(t, tunnel.socksAddr, echoAddr, "olcrtc-metered")
+	// ai-generated: leave the TCP stream open until /stats reports its bytes.
+	conn := eventuallyConnectViaSOCKS(t, tunnel.socksAddr, echoAddr)
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("olcrtc-metered")
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("write metered TCP payload: %v", err)
+	}
+	echo := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, echo); err != nil || !bytes.Equal(echo, payload) {
+		t.Fatalf("read metered TCP echo: %q, %v", echo, err)
 	}
 
-	// The meter counts a stream once its copy loops finish, so poll.
+	sent := len(payload)
 	wantID := keyID(t, altKeyHex)
 	otherID := keyID(t, testKeyHex)
 	deadline := time.Now().Add(15 * time.Second)
@@ -98,6 +109,8 @@ func TestMultiKeyUDPDatagramMetersByPinnedKeyFullStack(t *testing.T) {
 	}
 
 	udpConn, tcpConn, relayAddr := connectViaSOCKSUDP(t, tunnel.socksAddr)
+	// ai-generated: leave the UDP association open during the stats poll.
+	defer func() { _ = udpConn.Close(); _ = tcpConn.Close() }()
 	payload := []byte("olcrtc-udp-multikey")
 	if _, err := udpConn.WriteToUDP(buildSocksUDPPacket(t, echoAddr, payload), relayAddr); err != nil {
 		t.Fatalf("write socks udp packet: %v", err)
@@ -111,11 +124,6 @@ func TestMultiKeyUDPDatagramMetersByPinnedKeyFullStack(t *testing.T) {
 	if _, got := parseSocksUDPPacket(t, buf[:n]); !bytes.Equal(got, payload) {
 		t.Fatalf("udp echo = %q, want %q", got, payload)
 	}
-
-	// The meter counts a flow when it closes; tearing the association down
-	// sends the flow-close frames to the server.
-	_ = udpConn.Close()
-	_ = tcpConn.Close()
 
 	wantID := keyID(t, altKeyHex)
 	otherID := keyID(t, testKeyHex)

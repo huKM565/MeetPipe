@@ -8,6 +8,14 @@ import (
 	"testing"
 )
 
+// ai-generated: seed cumulative counts directly in tests.
+func (m *meter) add(sessionID string, up, down uint64) {
+	if counters := m.countersFor(sessionID); counters != nil {
+		counters.up.Add(up)
+		counters.down.Add(down)
+	}
+}
+
 func TestMeterAttributesPerKeyAndTotals(t *testing.T) {
 	m := newMeter()
 	m.bind("sess-A", "keyaaa0000000000")
@@ -66,6 +74,28 @@ func TestStatsHandlerServesContractJSON(t *testing.T) {
 	}
 }
 
+// ai-generated: regression coverage for detecting counter resets between server instances.
+func TestStatsHandlerIdentifiesCounterInstance(t *testing.T) {
+	readID := func(m *meter) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/stats", http.NoBody)
+		m.statsHandler(func() LinkState { return LinkUp }).ServeHTTP(rec, req)
+		var body struct {
+			InstanceID string `json:"instance_id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body.InstanceID
+	}
+	first := newMeter()
+	id := readID(first)
+	if id == "" || readID(first) != id || readID(newMeter()) == id {
+		t.Fatal("instance_id must be set, stable within one meter and unique across meters")
+	}
+}
+
 // TestStatsHandlerReportsTheLinkState pins the field an operator's agent
 // reads to tell a server a client could pair with from one that is still
 // looking for its room - and pins that adding it moved no other field.
@@ -101,8 +131,9 @@ func TestStatsHandlerReportsTheLinkState(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
 				t.Fatalf("bad json: %v (%s)", err, rec.Body.String())
 			}
-			if len(raw) != 3 || raw["keys"] == nil || raw["total"] == nil {
-				t.Fatalf("the /stats object is no longer {link, keys, total}: %s", rec.Body.String())
+			if len(raw) != 5 || raw["keys"] == nil || raw["total"] == nil ||
+				raw["instance_id"] == nil || raw["keyring_revision"] == nil {
+				t.Fatalf("unexpected /stats fields: %s", rec.Body.String())
 			}
 			if got := string(raw["link"]); got != strconv.Quote(string(state)) {
 				t.Fatalf("link = %s, want %s", got, strconv.Quote(string(state)))

@@ -3,11 +3,15 @@ package server
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/openlibrecommunity/olcrtc/internal/crypto"
+	"github.com/openlibrecommunity/olcrtc/internal/muxconn"
 	"github.com/openlibrecommunity/olcrtc/internal/udpwire"
 )
 
@@ -70,6 +74,76 @@ func TestCloseUDPFlowReportsTrafficOnce(t *testing.T) {
 	if _, ok := s.udpFlows[key]; ok {
 		t.Fatal("flow still present after close")
 	}
+}
+
+// ai-generated: datagram transport that acknowledges a reply in the live-meter test.
+type meterUDPTransport struct {
+	serverLinkStub
+	replied chan struct{}
+}
+
+// ai-generated: signal that the server sent a datagram.
+func (t *meterUDPTransport) SendDatagram([]byte) error {
+	close(t.replied)
+	return nil
+}
+
+// ai-generated: implement the datagram transport test interface.
+func (t *meterUDPTransport) DatagramCanSend() bool { return true }
+
+// ai-generated: cover live per-key datagram counts and closure without double-counting.
+func TestMeterCountsAnOpenUDPFlow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const keyID = "udp-key"
+		group := muxconn.PrePinned(newServerTestKeys(t), keyID)
+		clientKeys, err := crypto.NewKeySet([]byte("01234567890123456789012345678901"), crypto.Client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, target := net.Pipe()
+		defer func() { _ = conn.Close(); _ = target.Close() }()
+		link := &meterUDPTransport{replied: make(chan struct{})}
+		key := serverUDPKey{flowID: 10}
+		endpoint := udpwire.Endpoint{Host: testUDPDNSGoogle, Port: 53}
+		m := newMeter()
+		flow := &serverUDPFlow{
+			key: key, conn: conn, endpoint: endpoint, sessionID: testUDPSessionID,
+			entry: group.Pinned(), counters: m.datagramCounters(group.Pinned()),
+		}
+		s := &Server{
+			group: group, sessionID: testUDPSessionID, ln: link, meter: m,
+			udpFlows: map[serverUDPKey]*serverUDPFlow{key: flow},
+		}
+		wire, err := udpwire.Encode(udpwire.Frame{
+			Type: udpwire.FrameTypePacket, FlowID: key.flowID, Endpoint: endpoint, Payload: []byte("dns"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := clientKeys.SealInto(nil, wire, udpAAD())
+		if err != nil {
+			t.Fatal(err)
+		}
+		go s.readUDPFlow(flow)
+		go s.onDatagram(sealed)
+		if _, err := io.ReadFull(target, make([]byte, 3)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := target.Write([]byte("reply")); err != nil {
+			t.Fatal(err)
+		}
+		<-link.replied
+		synctest.Wait()
+		want := StatsDirection{Up: 3, Down: 5}
+		if got := m.snapshot().Keys[keyID]; got != want {
+			t.Fatalf("while open: got %+v, want %+v", got, want)
+		}
+		s.closeUDPFlow(key)
+		synctest.Wait()
+		if got := m.snapshot().Total; got != want {
+			t.Fatalf("after close: got %+v, want %+v", got, want)
+		}
+	})
 }
 
 func TestGetOrCreateUDPFlowRejectsNewFlowAtLimit(t *testing.T) {

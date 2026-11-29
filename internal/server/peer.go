@@ -91,12 +91,14 @@ func (ps *peerSession) sid() string {
 	return ps.sessionID
 }
 
-func (ps *peerSession) setHandshake(result handshakeResult) bool {
+// ai-generated: bind the meter before making the session ID visible to stream handlers.
+func (ps *peerSession) setHandshake(result handshakeResult, accounting *meter) bool {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	if ps.closed {
 		return false
 	}
+	accounting.bind(result.sessionID, ps.group.KeyID())
 	ps.sessionID = result.sessionID
 	ps.deviceID = result.deviceID
 	return true
@@ -462,11 +464,10 @@ func (s *Server) acceptPeerHandshake(ctx context.Context, peer *peerSession) {
 			s.removePeer(peer, "handshake failed")
 			return
 		}
-		if !peer.setHandshake(handshakeResult{sessionID: sessionID, deviceID: hello.DeviceID}) {
+		if !peer.setHandshake(handshakeResult{sessionID: sessionID, deviceID: hello.DeviceID}, s.meter) {
 			_ = stream.Close()
 			return
 		}
-		s.meter.bind(sessionID, peer.group.KeyID())
 		peer.signalReady()
 		s.health.RecordSession(sessionID)
 		s.onOpen(sessionID, hello.DeviceID, hello.Claims)
@@ -565,7 +566,7 @@ func (s *Server) establishPeerSession(peer *peerSession) bool {
 		s.removePeer(peer, "handshake failed")
 		return false
 	}
-	if !peer.setHandshake(result) {
+	if !peer.setHandshake(result, s.meter) {
 		// ai-generated: the close of a session the peer's teardown cannot
 		// see (olcrtc#49). The peer was ended while its hello was being
 		// answered - it started its session over - and the session opened
@@ -575,11 +576,6 @@ func (s *Server) establishPeerSession(peer *peerSession) bool {
 		s.trackPeerClose(result.sessionID, "closed")
 		return false
 	}
-	// This is the handshake path of transports that route peers without a
-	// per-peer control plane (datachannel over jitsi or livekit): the meter
-	// learns the session's key here, as acceptPeerHandshake does for the
-	// control-plane path.
-	s.meter.bind(result.sessionID, peer.group.KeyID())
 	s.startPeerControlLoop(ctx, peer, stream)
 	return true
 }
@@ -638,6 +634,7 @@ func (s *Server) endPeer(peer *peerSession, reason string, notify bool) {
 		return
 	}
 	delete(s.peerSessions, peer.peerID)
+	s.markPeerEndingLocked(peer) // ai-generated: keep the detached session visible to key reload.
 	if s.retiring == nil {
 		s.retiring = make(map[string]*peerSession)
 	}
@@ -653,6 +650,24 @@ func (s *Server) endPeer(peer *peerSession, reason string, notify bool) {
 	if own {
 		s.retirePeer(peer.peerID)
 	}
+}
+
+// ai-generated: track a detached peer until its teardown completes.
+func (s *Server) markPeerEndingLocked(peer *peerSession) {
+	if s.endingPeers == nil {
+		s.endingPeers = make(map[*peerSession]struct{})
+	}
+	s.endingPeers[peer] = struct{}{}
+}
+
+// ai-generated: detach every active peer for reconnect or shutdown while keeping teardown visible.
+func (s *Server) detachPeersLocked() map[string]*peerSession {
+	peers := s.peerSessions
+	for _, peer := range peers {
+		s.markPeerEndingLocked(peer)
+	}
+	s.peerSessions = make(map[string]*peerSession)
+	return peers
 }
 
 // retireEndedLocked tells the transport that the session ended for peerID
@@ -735,6 +750,10 @@ func (s *Server) endPeerSession(peer *peerSession, reason string, notify bool) {
 			s.onClose(teardown.sessionID, reason)
 			s.trackPeerClose(teardown.sessionID, reason)
 		}
+		// ai-generated: the keyring reload can ignore the peer after its conns close.
+		s.sessMu.Lock()
+		delete(s.endingPeers, peer)
+		s.sessMu.Unlock()
 	})
 }
 

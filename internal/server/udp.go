@@ -24,7 +24,7 @@ import (
 // SOCKS5 UDP relay, server side: every datagram a peer sends is opened with
 // the key its pin group settled on, decoded as a udpwire frame and relayed
 // to the target as a flow keyed by (peer, flow id); replies travel back
-// sealed under the same key. Flows are metered like streams when they close.
+// sealed under the same key.
 //
 // ai-generated: ported from the fork onto the v2 key sets.
 
@@ -40,6 +40,7 @@ const (
 var (
 	errTooManyUDPFlows = errors.New("too many udp flows")
 	errSocksUDPReply   = errors.New("bad socks5 udp associate reply")
+	errRevokedUDPKey   = errors.New("udp flow key was revoked") // ai-generated: reject pending flows after removal.
 )
 
 type udpDialTarget struct {
@@ -67,9 +68,12 @@ type serverUDPFlow struct {
 	// entry is the ring entry this flow's peer pinned; replies are sealed
 	// under it, so a flow always answers in the key that opened it.
 	entry     *crypto.RingEntry
+	counters  *keyCounters // ai-generated: per-key totals for live datagram metering.
 	bytesIn   atomic.Uint64
 	bytesOut  atomic.Uint64
 	closeOnce sync.Once
+	sendMu    sync.Mutex // ai-generated: synchronize replies with closing the target socket.
+	closed    bool
 }
 
 func (s *Server) onDatagram(ciphertext []byte) {
@@ -122,6 +126,10 @@ func (s *Server) handleDatagram(peerID string, ciphertext []byte) {
 	n, err := flow.conn.Write(frame.Payload)
 	if n > 0 {
 		flow.bytesIn.Add(uint64(n))
+		// ai-generated: update the authenticated key before the flow closes.
+		if flow.counters != nil {
+			flow.counters.up.Add(uint64(n))
+		}
 		flow.touch(time.Now())
 	}
 	if err != nil {
@@ -165,27 +173,37 @@ func (s *Server) getOrCreateUDPFlow(
 		endpoint:  endpoint,
 		sessionID: sessionID,
 		entry:     entry,
+		counters:  s.meter.datagramCounters(entry), // ai-generated: bind live counts to the opening key.
 	}
 	flow.touch(time.Now())
-	s.udpMu.Lock()
-	if existing := s.udpFlows[key]; existing != nil {
-		s.udpMu.Unlock()
+	registered, err := s.registerUDPFlow(flow) // ai-generated: validate the key again after the dial.
+	if err != nil || registered != flow {
 		_ = conn.Close()
-		return existing, nil
+		return registered, err
 	}
-	if len(s.udpFlows) >= normalizeMaxUDPFlows(s.maxUDPFlows) {
-		s.udpMu.Unlock()
-		_ = conn.Close()
-		return nil, errTooManyUDPFlows
-	}
-	s.udpFlows[key] = flow
-	s.udpMu.Unlock()
 
 	// ai-generated: the access line of a destination the session had not used
 	// (access_log). The flow that won the race to be made is the one that
 	// writes it, and a refused target never got here.
 	s.access.udp(sessionID, endpoint.Host, endpoint.Port)
 	go s.readUDPFlow(flow)
+	return flow, nil
+}
+
+// ai-generated: serialize UDP admission with the reload cleanup after a dial completes.
+func (s *Server) registerUDPFlow(flow *serverUDPFlow) (*serverUDPFlow, error) {
+	s.udpMu.Lock()
+	defer s.udpMu.Unlock()
+	if s.ring != nil && flow.entry != nil && !s.ring.Ring().Holds(flow.entry.Keys) {
+		return nil, errRevokedUDPKey
+	}
+	if existing := s.udpFlows[flow.key]; existing != nil {
+		return existing, nil
+	}
+	if len(s.udpFlows) >= normalizeMaxUDPFlows(s.maxUDPFlows) {
+		return nil, errTooManyUDPFlows
+	}
+	s.udpFlows[flow.key] = flow
 	return flow, nil
 }
 
@@ -388,9 +406,16 @@ func (s *Server) readUDPFlow(flow *serverUDPFlow) {
 			Endpoint: flow.endpoint,
 			Payload:  buf[:n],
 		}
-		if s.sendUDPFrame(flow.key.peerID, flow.entry, frame) {
+		// ai-generated: a reply previously read from the socket must finish before revocation.
+		flow.sendMu.Lock()
+		if !flow.closed && s.sendUDPFrame(flow.key.peerID, flow.entry, frame) {
 			flow.bytesOut.Add(uint64(n))
+			// ai-generated: count successfully sent replies for this key.
+			if flow.counters != nil {
+				flow.counters.down.Add(uint64(n))
+			}
 		}
+		flow.sendMu.Unlock()
 	}
 }
 
@@ -438,6 +463,9 @@ func (s *Server) sendUDPFrame(peerID string, entry *crypto.RingEntry, frame udpw
 func (s *Server) closeUDPFlow(key serverUDPKey) {
 	s.udpMu.Lock()
 	flow := s.udpFlows[key]
+	if flow != nil {
+		flow.closeSocket()
+	}
 	delete(s.udpFlows, key)
 	s.udpMu.Unlock()
 	if flow != nil {
@@ -448,6 +476,11 @@ func (s *Server) closeUDPFlow(key serverUDPKey) {
 func (s *Server) closeAllUDPFlows() {
 	s.udpMu.Lock()
 	flows := s.udpFlows
+	for _, flow := range flows {
+		if flow != nil {
+			flow.closeSocket()
+		}
+	}
 	s.udpFlows = make(map[serverUDPKey]*serverUDPFlow)
 	s.udpMu.Unlock()
 	for _, flow := range flows {
@@ -457,39 +490,40 @@ func (s *Server) closeAllUDPFlows() {
 	}
 }
 
-// closePeerUDPFlows ends the relay flows of peerID. A flow is fed by its
-// target, not by the peer, and answers under the key that opened it: a peer
-// whose key is gone must not go on receiving what its target sends.
+// closeRemovedKeyUDPFlows closes flows pinned to keys that are outside ring.
 //
-// ai-generated: the whole method (ring reload on SIGHUP).
-func (s *Server) closePeerUDPFlows(peerID string) {
+// ai-generated: check the pinned key even when a flow has no current peer session.
+func (s *Server) closeRemovedKeyUDPFlows(ring *crypto.KeyRing) {
 	var ended []*serverUDPFlow
 	s.udpMu.Lock()
 	for key, flow := range s.udpFlows {
-		if key.peerID == peerID {
+		if flow != nil && flow.entry != nil && !ring.Holds(flow.entry.Keys) {
+			flow.closeSocket()
 			ended = append(ended, flow)
 			delete(s.udpFlows, key)
 		}
 	}
 	s.udpMu.Unlock()
 	for _, flow := range ended {
-		if flow != nil {
-			s.finishUDPFlow(flow)
-		}
+		s.finishUDPFlow(flow)
 	}
+}
+
+// ai-generated: stop a UDP flow and wait for any reply being handed to the carrier.
+func (flow *serverUDPFlow) closeSocket() {
+	flow.sendMu.Lock()
+	defer flow.sendMu.Unlock()
+	flow.closed = true
+	_ = flow.conn.Close()
 }
 
 func (s *Server) finishUDPFlow(flow *serverUDPFlow) {
 	flow.closeOnce.Do(func() {
-		_ = flow.conn.Close()
 		bytesIn := flow.bytesIn.Load()
 		bytesOut := flow.bytesOut.Load()
 		if flow.sessionID == "" || (bytesIn == 0 && bytesOut == 0) {
 			return
 		}
-		// Attribute the flow's bytes to the session's key like a stream:
-		// up is client to internet, which is bytesIn here.
-		s.meter.add(flow.sessionID, bytesIn, bytesOut)
 		if s.onTraffic == nil {
 			return
 		}

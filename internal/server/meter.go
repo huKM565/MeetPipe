@@ -13,29 +13,47 @@ import (
 	"encoding/json"
 	"net/http"
 	"sync"
+	"sync/atomic"
+
+	"github.com/google/uuid"
+
+	"github.com/openlibrecommunity/olcrtc/internal/crypto"
 )
 
 // keyCounters holds one key's cumulative byte totals since srv start.
 // up = client→internet, down = internet→client.
 type keyCounters struct {
-	up   uint64
-	down uint64
+	up   atomic.Uint64 // ai-generated: TCP and UDP can update these without the map lock.
+	down atomic.Uint64
 }
 
 // meter accumulates per-key traffic and maps sessions to their paired key.
 // Safe for concurrent use: OnTraffic fires from many stream goroutines while
 // the stats handler reads snapshots.
 type meter struct {
-	mu         sync.Mutex
-	perKey     map[string]*keyCounters
-	sessionKey map[string]string // sessionID -> keyID
+	mu              sync.Mutex
+	perKey          map[string]*keyCounters
+	sessionKey      map[string]string // sessionID -> keyID
+	instanceID      string            // ai-generated: identifies a lifetime of the counters.
+	keyringRevision string            // ai-generated: the confirmed keyring revision.
 }
 
 func newMeter() *meter {
 	return &meter{
 		perKey:     make(map[string]*keyCounters),
 		sessionKey: make(map[string]string),
+		instanceID: uuid.NewString(), // ai-generated: fresh ID on each counter reset.
 	}
+}
+
+// ai-generated: publish or clear the applied keyring fingerprint.
+func (m *meter) setKeyringRevision(revision string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.keyringRevision = revision
 }
 
 // bind records which key a session was paired to. keyID "" (single key
@@ -48,10 +66,28 @@ func (m *meter) bind(sessionID, keyID string) {
 	}
 	m.mu.Lock()
 	m.sessionKey[sessionID] = keyID
-	if _, ok := m.perKey[keyID]; !ok {
-		m.perKey[keyID] = &keyCounters{}
-	}
+	m.ensureKeyCounters(keyID)
 	m.mu.Unlock()
+}
+
+// ai-generated: get or initialize the authenticated key's counters under mu.
+func (m *meter) ensureKeyCounters(keyID string) *keyCounters {
+	counters := m.perKey[keyID]
+	if counters == nil {
+		counters = &keyCounters{}
+		m.perKey[keyID] = counters
+	}
+	return counters
+}
+
+// ai-generated: attribute an authenticated datagram to its pinned key even before session bookkeeping finishes.
+func (m *meter) datagramCounters(entry *crypto.RingEntry) *keyCounters {
+	if m == nil || entry == nil || entry.KeyID == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ensureKeyCounters(entry.KeyID)
 }
 
 // keyOf is the id of the key a session was bound to, or "" for a session that
@@ -67,24 +103,14 @@ func (m *meter) keyOf(sessionID string) string {
 	return m.sessionKey[sessionID]
 }
 
-// add attributes a finished stream's byte counts to the session's key. A
-// session with no bound key is silently skipped.
-func (m *meter) add(sessionID string, up, down uint64) {
+// ai-generated: resolve the counters once when a TCP stream or UDP flow opens.
+func (m *meter) countersFor(sessionID string) *keyCounters {
 	if m == nil {
-		return
+		return nil
 	}
 	m.mu.Lock()
-	keyID, ok := m.sessionKey[sessionID]
-	if ok {
-		c := m.perKey[keyID]
-		if c == nil {
-			c = &keyCounters{}
-			m.perKey[keyID] = c
-		}
-		c.up += up
-		c.down += down
-	}
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	return m.perKey[m.sessionKey[sessionID]]
 }
 
 // StatsDirection is one {up,down} pair in the /stats JSON. Exported so the
@@ -100,20 +126,28 @@ type StatsBody struct {
 	// Link says whether the server is joined to its room (see LinkState).
 	// It was added beside the totals rather than inside them so a parser
 	// that only knows the totals keeps working.
-	Link  LinkState                 `json:"link"`
-	Keys  map[string]StatsDirection `json:"keys"`
-	Total StatsDirection            `json:"total"`
+	Link            LinkState                 `json:"link"`
+	Keys            map[string]StatsDirection `json:"keys"`
+	Total           StatsDirection            `json:"total"`
+	InstanceID      string                    `json:"instance_id"`      // ai-generated: changes when counters reset.
+	KeyringRevision string                    `json:"keyring_revision"` // ai-generated: empty while applying a reload.
 }
 
 // snapshot copies the current counters for serialization.
 func (m *meter) snapshot() StatsBody {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	resp := StatsBody{Keys: make(map[string]StatsDirection, len(m.perKey))}
+	// ai-generated: include the counter generation and read byte counts atomically.
+	resp := StatsBody{
+		Keys:            make(map[string]StatsDirection, len(m.perKey)),
+		InstanceID:      m.instanceID,
+		KeyringRevision: m.keyringRevision,
+	}
 	for keyID, c := range m.perKey {
-		resp.Keys[keyID] = StatsDirection{Up: c.up, Down: c.down}
-		resp.Total.Up += c.up
-		resp.Total.Down += c.down
+		counts := StatsDirection{Up: c.up.Load(), Down: c.down.Load()}
+		resp.Keys[keyID] = counts
+		resp.Total.Up += counts.Up
+		resp.Total.Down += counts.Down
 	}
 	return resp
 }

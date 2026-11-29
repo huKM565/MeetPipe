@@ -108,6 +108,12 @@ A server whose keys are in `crypto.keys_file` reads the file again on `SIGHUP`, 
 
 The `data` directory must contain files named `names` and `surnames`, one display-name component per line. The embedded dictionaries remain active when `data` is omitted.
 
+## Traffic counters
+
+`GET /stats` returns cumulative `up` and `down` byte counts per key in `keys`, their sum in `total`, and the carrier state in `link`. The counts include bytes from open TCP streams and UDP flows. Compare `instance_id` across polls to detect a counter reset, including when the new counters have already overtaken the previous sample. A new server instance gets a fresh ID.
+
+`keyring_revision` identifies the applied key ring. To compute it, sort the key IDs, join them with LF and no trailing newline, and encode their SHA-256 digest in hex. The field is empty while a reload is applying, including while sessions and flows for removed keys are being closed.
+
 ## Direct routes
 
 `route.direct` and `route.direct_file` (client only) name the destinations that bypass the tunnel. A CONNECT to a listed name or address is dialed by the client itself, over the same protected socket the provider uses, so on a phone it leaves through the physical interface. A CONNECT for an address the rules do not list is answered first and the client's first bytes are read for a TLS server name or an HTTP `Host`: a listed name found there is dialed directly, by that name; anything else takes the tunnel with those bytes replayed. With `udp.enabled`, datagrams to a listed target are relayed by the client too, and a DNS query (port 53) for a listed name is answered by the client's own resolver (`net.dns` and the network's servers) instead of through the exit. `domain:` matches the name and everything under it, `full:` the name only; a line that is not a rule fails the start.

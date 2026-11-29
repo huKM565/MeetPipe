@@ -952,7 +952,7 @@ func TestPeerSessionConcurrentAccess(t *testing.T) {
 			defer wg.Done()
 			switch i % 4 {
 			case 0:
-				ps.setHandshake(handshakeResult{sessionID: "sid", deviceID: "dev"})
+				ps.setHandshake(handshakeResult{sessionID: "sid", deviceID: "dev"}, nil)
 			case 1:
 				ps.attachData(muxconn.New(ln, keys), nil)
 			case 2:

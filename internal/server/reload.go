@@ -15,8 +15,12 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"github.com/openlibrecommunity/olcrtc/internal/crypto"
@@ -48,6 +52,17 @@ type keyReload struct {
 	closed  int // sessions closed because their key left
 }
 
+// ai-generated: fingerprint the applied set of keys without exposing key material.
+func keyringRevision(ring *crypto.KeyRing) string {
+	ids := make([]string, 0, ring.Len())
+	for _, entry := range ring.Entries() {
+		ids = append(ids, entry.KeyID)
+	}
+	slices.Sort(ids)
+	sum := sha256.Sum256([]byte(strings.Join(slices.Compact(ids), "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
 // reloadKeys swaps the ring for the one read returns, and closes the sessions
 // whose key is not in it. Nothing changes when read fails or its keys do not
 // make a ring: the error is for the caller to end the run with. ctx is the
@@ -64,11 +79,14 @@ func (s *Server) reloadKeys(ctx context.Context, read func() ([]string, error)) 
 	if err != nil {
 		return keyReload{}, fmt.Errorf("build key ring: %w", err)
 	}
+	// ai-generated: withhold confirmation until the removed peers are closed.
+	s.meter.setKeyringRevision("")
 	// From the swap on, every pairing is tried against next, and every pin
 	// the old ring made is visible to the walk below (RingSource.Swap).
 	s.ring.Swap(next)
 	res := keyReload{keys: next.Len(), added: countUnheld(next, prev), removed: countUnheld(prev, next)}
 	res.closed = s.closeRemoved(ctx, next)
+	s.meter.setKeyringRevision(keyringRevision(next))
 	logger.Infof("key ring reloaded: %s (added %d, removed %d), closed %s",
 		plural(res.keys, "key"), res.added, res.removed, plural(res.closed, "peer"))
 	return res, nil
@@ -82,24 +100,38 @@ func (s *Server) reloadKeys(ctx context.Context, read func() ([]string, error)) 
 // rebuilds peer routing the way a reconnect does).
 func (s *Server) closeRemoved(ctx context.Context, ring *crypto.KeyRing) int {
 	gone := make(map[string]*peerSession)
+	// ai-generated: include peers already detached and wait for an ongoing singleton replacement.
+	var ending []*peerSession
+	s.reinstallMu.Lock()
 	s.sessMu.RLock()
 	for id, peer := range s.peerSessions {
 		if pinnedOutside(peer.group, ring) {
 			gone[id] = peer
 		}
 	}
+	for peer := range s.endingPeers {
+		if pinnedOutside(peer.group, ring) {
+			ending = append(ending, peer)
+		}
+	}
 	single, session := s.group, s.session
 	s.sessMu.RUnlock()
+	s.reinstallMu.Unlock()
 
 	s.closePeers(gone, func(peer *peerSession) {
 		s.removePeer(peer, closeKeyRemoved)
-		s.closePeerUDPFlows(peer.peerID)
+		// ai-generated: wait if another goroutine started removing this peer.
+		s.endPeerSession(peer, closeKeyRemoved, true)
 	})
+	for _, peer := range ending {
+		s.endPeerSession(peer, closeKeyRemoved, true)
+	}
 	closed := len(gone)
 	if pinnedOutside(single, ring) {
 		s.reinstallSessionFor(ctx, session, closeKeyRemoved)
 		closed++
 	}
+	s.closeRemovedKeyUDPFlows(ring) // ai-generated: include flows whose peer session already ended.
 	return closed
 }
 

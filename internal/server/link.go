@@ -250,9 +250,8 @@ func (s *Server) detachPeerRouting() peerRoutingTeardown {
 		pair: s.pair, conn: s.conn, session: s.session,
 		controlConn: s.controlConn, controlSession: s.controlSess,
 		controlStream: s.controlStrm, controlStop: s.controlStop,
-		peers: s.peerSessions, sessionID: s.sessionID,
+		peers: s.detachPeersLocked(), sessionID: s.sessionID,
 	}
-	s.peerSessions = make(map[string]*peerSession)
 	s.pair, s.conn, s.session, s.group = nil, nil, nil, nil
 	s.controlConn, s.controlSess = nil, nil
 	s.controlStrm, s.controlStop = nil, nil
@@ -372,9 +371,8 @@ func (s *Server) closeSession() {
 	controlConn := s.controlConn
 	control := s.controlStrm
 	controlStop := s.controlStop
-	peers := s.peerSessions
+	peers := s.detachPeersLocked()
 	oldSessionID := s.sessionID
-	s.peerSessions = make(map[string]*peerSession)
 	s.pair, s.session, s.controlSess = nil, nil, nil
 	s.conn, s.controlConn, s.group = nil, nil, nil
 	s.controlStrm, s.controlStop = nil, nil

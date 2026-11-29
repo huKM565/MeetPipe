@@ -3,8 +3,11 @@ package server
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	goruntime "runtime"
 	"strings"
@@ -18,7 +21,6 @@ import (
 	"github.com/openlibrecommunity/olcrtc/internal/runtime"
 	"github.com/openlibrecommunity/olcrtc/internal/transport"
 	"github.com/openlibrecommunity/olcrtc/internal/tunnelcore"
-	"github.com/openlibrecommunity/olcrtc/internal/udpwire"
 )
 
 // ai-generated: the whole file (a server takes a new key ring in place).
@@ -100,6 +102,7 @@ func newReloadRig(t *testing.T, psks ...string) *reloadRig {
 	link := &relayLinkStub{}
 	s := newRelayServer(t, link)
 	s.ring = ringOfPSKs(t, psks...)
+	s.meter.setKeyringRevision(keyringRevision(s.ring.Ring())) // ai-generated: initialize the startup revision on the relay fixture.
 	rig := &reloadRig{s: s, closes: &closeLog{}, clients: make(map[string]*relayClient)}
 	s.onClose = rig.closes.add
 	link.mu.Lock()
@@ -171,6 +174,91 @@ func TestAReloadThatKeepsAPeersKeyLeavesThePeerRunning(t *testing.T) {
 	rig.s.meter.add(sid, 1, 2)
 	if got := rig.s.meter.snapshot().Keys[idA]; got != (StatsDirection{Up: 11, Down: 22}) {
 		t.Fatalf("the key's counters = %+v, want 11 up and 22 down", got)
+	}
+}
+
+// ai-generated: verify the externally visible confirmation on startup and after a revocation.
+func TestKeyringRevisionConfirmsOnlyCompletedReload(t *testing.T) {
+	const initial = "7ab5530a45b812970c4554a8a085c9bf7a53e7e5ac0ea41976267d795a9ee5cf"
+	const revoked = "3a2aef2a3717371a35d77efa9a75fadf6acb30043611111422fe1f5d453973d5"
+	rig := newReloadRig(t, ringPSKB, ringPSKA, ringPSKA)
+	closing := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	rig.s.onClose = func(_ string, reason string) {
+		if reason == closeKeyRemoved {
+			close(closing)
+			<-release
+		}
+	}
+	handler := rig.s.meter.statsHandler(rig.s.LinkState)
+	readRevision := func() string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/stats", http.NoBody))
+		var body struct {
+			Revision string `json:"keyring_revision"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body.Revision
+	}
+	if got := readRevision(); got != initial {
+		t.Fatalf("initial keyring revision = %q, want %s", got, initial)
+	}
+	rig.join(t, "peer-a", ringPSKA)
+	done := make(chan error, 1)
+	go func() {
+		_, err := rig.s.reloadKeys(context.Background(), keysOf(ringPSKB))
+		done <- err
+	}()
+	select {
+	case <-closing:
+	case err := <-done:
+		t.Fatalf("reload returned before closing the removed peer: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("reload did not close the removed peer")
+	}
+	if got := readRevision(); got != "" {
+		t.Fatalf("revision during reload = %q, want empty", got)
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reload did not finish")
+	}
+	if got := readRevision(); got != revoked {
+		t.Fatalf("keyring revision after revocation = %q, want %s", got, revoked)
+	}
+	if _, err := rig.s.reloadKeys(context.Background(), keysOf()); err == nil {
+		t.Fatal("reload accepted an empty ring")
+	}
+	if got := readRevision(); got != revoked {
+		t.Fatalf("failed reload changed the applied revision to %q", got)
+	}
+}
+
+// ai-generated: cover a revoked peer already detached for reconnect when reload begins.
+func TestAReloadEndsADetachedPeerWhoseKeyLeft(t *testing.T) {
+	rig := newReloadRig(t, ringPSKA, ringPSKB)
+	_, peer := rig.join(t, "peer-a", ringPSKA)
+	defer rig.s.closePeerSession(peer, "test cleanup")
+	session := peer.dataSession()
+	rig.s.sessMu.Lock()
+	rig.s.detachPeersLocked()
+	rig.s.sessMu.Unlock()
+
+	if _, err := rig.s.reloadKeys(context.Background(), keysOf(ringPSKB)); err != nil {
+		t.Fatal(err)
+	}
+	if !session.IsClosed() {
+		t.Fatal("reload confirmed a new ring before closing the detached peer")
 	}
 }
 
@@ -581,14 +669,19 @@ func (c *closeSpy) Close() error {
 // whatever its target sends, for as long as the target does.
 func TestAReloadEndsTheUDPFlowsOfAPeerWhoseKeyLeft(t *testing.T) {
 	rig := newReloadRig(t, ringPSKA, ringPSKB)
-	rig.join(t, "peer-a", ringPSKA)
-	rig.join(t, "peer-b", ringPSKB)
-	flows := map[string]*closeSpy{"peer-a": {}, "peer-b": {}}
+	_, peerA := rig.join(t, "peer-a", ringPSKA)
+	_, peerB := rig.join(t, "peer-b", ringPSKB)
+	flows := map[string]*closeSpy{"peer-a": {}, "peer-b": {}, "orphan": {}}
+	entries := map[string]*cryptopkg.RingEntry{
+		"peer-a": peerA.group.Pinned(),
+		"peer-b": peerB.group.Pinned(),
+		"orphan": peerA.group.Pinned(),
+	}
 	rig.s.udpMu.Lock()
 	rig.s.udpFlows = make(map[serverUDPKey]*serverUDPFlow)
 	for peerID, spy := range flows {
 		key := serverUDPKey{peerID: peerID, flowID: 1}
-		rig.s.udpFlows[key] = &serverUDPFlow{key: key, conn: spy, endpoint: udpwire.Endpoint{Host: "192.0.2.1", Port: 53}}
+		rig.s.udpFlows[key] = &serverUDPFlow{key: key, conn: spy, entry: entries[peerID]}
 	}
 	rig.s.udpMu.Unlock()
 
@@ -599,8 +692,15 @@ func TestAReloadEndsTheUDPFlowsOfAPeerWhoseKeyLeft(t *testing.T) {
 	if !flows["peer-a"].closed.Load() {
 		t.Fatal("the UDP flow of a peer whose key was removed was left running")
 	}
+	if !flows["orphan"].closed.Load() {
+		t.Fatal("the UDP flow of a removed key without a peer session was left running")
+	}
 	if flows["peer-b"].closed.Load() {
 		t.Fatal("the UDP flow of a peer whose key stays was ended")
+	}
+	late := &serverUDPFlow{key: serverUDPKey{peerID: "peer-a", flowID: 2}, entry: entries["peer-a"]}
+	if _, err := rig.s.registerUDPFlow(late); !errors.Is(err, errRevokedUDPKey) {
+		t.Fatalf("late registration error = %v, want revoked key", err)
 	}
 	rig.s.udpMu.Lock()
 	defer rig.s.udpMu.Unlock()

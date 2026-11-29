@@ -59,7 +59,17 @@ func CopyBidirectional(
 	left io.ReadWriteCloser,
 	right io.ReadWriteCloser,
 ) (CopyCounts, error) {
-	return copyBidirectional(ctx, left, right, HalfOpenGrace)
+	return CopyBidirectionalWithCounters(ctx, left, right, nil, nil)
+}
+
+// CopyBidirectionalWithCounters also updates the supplied counters as bytes are written.
+// ai-generated: the entry point for live counting.
+func CopyBidirectionalWithCounters(
+	ctx context.Context,
+	left, right io.ReadWriteCloser,
+	leftToRight, rightToLeft *atomic.Uint64,
+) (CopyCounts, error) {
+	return copyBidirectional(ctx, left, right, HalfOpenGrace, leftToRight, rightToLeft)
 }
 
 func copyBidirectional(
@@ -67,11 +77,13 @@ func copyBidirectional(
 	left io.ReadWriteCloser,
 	right io.ReadWriteCloser,
 	grace time.Duration,
+	leftToRight, rightToLeft *atomic.Uint64, // ai-generated: optional live counters
 ) (CopyCounts, error) {
 	var moved atomic.Uint64
 	results := make(chan copyResult, 2)
-	go copyOneWay(results, true, right, left, &moved)
-	go copyOneWay(results, false, left, right, &moved)
+	// ai-generated: pass each copy direction its own byte counter.
+	go copyOneWay(results, true, countingWriter{right, &moved, leftToRight}, left)
+	go copyOneWay(results, false, countingWriter{left, &moved, rightToLeft}, right)
 
 	var counts CopyCounts
 	closeBoth := func() {
@@ -145,8 +157,9 @@ func drain(results <-chan copyResult, counts *CopyCounts) error {
 	return result.err
 }
 
-func copyOneWay(results chan<- copyResult, leftToRight bool, dst io.Writer, src io.Reader, moved *atomic.Uint64) {
-	n, err := copyStream(countingWriter{dst, moved}, src)
+// ai-generated: accept the caller's counting writer.
+func copyOneWay(results chan<- copyResult, leftToRight bool, dst countingWriter, src io.Reader) {
+	n, err := copyStream(dst, src)
 	result := copyResult{leftToRight: leftToRight, err: err}
 	if n > 0 {
 		result.bytes = uint64(n)
@@ -159,12 +172,17 @@ func copyOneWay(results chan<- copyResult, leftToRight bool, dst io.Writer, src 
 type countingWriter struct {
 	io.Writer
 	moved *atomic.Uint64
+	total *atomic.Uint64 // ai-generated: optional cumulative per-key counter
 }
 
 func (w countingWriter) Write(p []byte) (int, error) {
 	n, err := w.Writer.Write(p)
 	if n > 0 {
 		w.moved.Add(uint64(n))
+		// ai-generated: publish the bytes even while the stream stays open.
+		if w.total != nil {
+			w.total.Add(uint64(n))
+		}
 	}
 	return n, err //nolint:wrapcheck // a transparent wrapper; callers classify this error themselves
 }

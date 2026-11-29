@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -220,11 +221,15 @@ func (s *Server) dispatch(ctx context.Context, stream *smux.Stream, request Conn
 	if _, err := stream.Write([]byte{tunnelcore.ConnectAckOK}); err != nil {
 		return
 	}
-	counts, copyErr := tunnelcore.CopyBidirectional(ctx, stream, conn)
+	// ai-generated: meter the authenticated key as writes complete.
+	var up, down *atomic.Uint64
+	if counters := s.meter.countersFor(sessionID); counters != nil {
+		up, down = &counters.up, &counters.down
+	}
+	counts, copyErr := tunnelcore.CopyBidirectionalWithCounters(ctx, stream, conn, up, down)
 	if errors.Is(copyErr, tunnelcore.ErrHalfOpenIdle) {
 		logger.Debugf("sid=%d %s closed: half-open and silent for %s", stream.ID(), addr, tunnelcore.HalfOpenGrace)
 	}
-	s.meter.add(sessionID, counts.LeftToRight, counts.RightToLeft)
 	if s.onTraffic != nil {
 		s.onTraffic(sessionID, addr, counts.LeftToRight, counts.RightToLeft)
 	}

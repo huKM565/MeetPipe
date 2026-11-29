@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -35,6 +37,48 @@ func TestCopyBidirectionalCountsBothDirections(t *testing.T) {
 	if left.writer.String() != "right" || right.writer.String() != "left" {
 		t.Fatalf("copied data = left %q, right %q", left.writer.String(), right.writer.String())
 	}
+}
+
+// ai-generated: regression coverage for live counters on an open TCP copy.
+func TestCopyBidirectionalPublishesCountersBeforeEitherSideCloses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		left, leftPeer := net.Pipe()
+		right, rightPeer := net.Pipe()
+		defer func() { _ = leftPeer.Close(); _ = rightPeer.Close() }()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var up, down atomic.Uint64
+		done := make(chan CopyCounts, 1)
+		go func() {
+			counts, _ := CopyBidirectionalWithCounters(ctx, left, right, &up, &down)
+			done <- counts
+		}()
+
+		go func() { _, _ = leftPeer.Write([]byte("request")) }()
+		go func() { _, _ = rightPeer.Write([]byte("reply")) }()
+		if _, err := io.ReadFull(rightPeer, make([]byte, 7)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(leftPeer, make([]byte, 5)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if up.Load() != 7 || down.Load() != 5 {
+			t.Fatalf("live counters = %d/%d, want 7/5", up.Load(), down.Load())
+		}
+		select {
+		case <-done:
+			t.Fatal("copy finished before either connection closed")
+		default:
+		}
+		cancel()
+		if counts := <-done; counts != (CopyCounts{LeftToRight: 7, RightToLeft: 5}) {
+			t.Fatalf("final counts = %+v, want 7/5", counts)
+		}
+		if up.Load() != 7 || down.Load() != 5 {
+			t.Fatalf("close counted bytes twice: %d/%d", up.Load(), down.Load())
+		}
+	})
 }
 
 // blockingConn reads until it is closed, like a peer that never sends its
@@ -94,7 +138,7 @@ func TestCopyBidirectionalClosesAHalfOpenConnAfterTheGrace(t *testing.T) {
 	right := newBlockingConn()
 	const grace = 20 * time.Millisecond
 	started := time.Now()
-	counts, err := copyBidirectional(context.Background(), left, right, grace)
+	counts, err := copyBidirectional(context.Background(), left, right, grace, nil, nil)
 	if !errors.Is(err, ErrHalfOpenIdle) {
 		t.Fatalf("copyBidirectional() error = %v, want ErrHalfOpenIdle", err)
 	}
@@ -136,7 +180,7 @@ func TestCopyBidirectionalGraceRunsFromTheLastByte(t *testing.T) {
 	left := &memoryConn{reader: bytes.NewReader(nil)}
 	right := &trickleConn{blockingConn: newBlockingConn(), every: 5 * time.Millisecond}
 	right.remaining.Store(10)
-	counts, err := copyBidirectional(context.Background(), left, right, 20*time.Millisecond)
+	counts, err := copyBidirectional(context.Background(), left, right, 20*time.Millisecond, nil, nil)
 	if !errors.Is(err, ErrHalfOpenIdle) {
 		t.Fatalf("copyBidirectional() error = %v, want ErrHalfOpenIdle once the trickle stopped", err)
 	}

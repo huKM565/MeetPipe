@@ -95,8 +95,7 @@ func TestMultiKeySecondRingKeyPairsAndRelays(t *testing.T) {
 	echoOnce(t, tunnel.socksAddr, echoAddr, "olcrtc-multikey")
 }
 
-// echoOnce drives one SOCKS echo round trip and closes the stream, which is
-// when the server attributes the stream's bytes.
+// echoOnce drives one SOCKS echo round trip and closes the stream.
 func echoOnce(t *testing.T, socksAddr, echoAddr, tag string) int {
 	t.Helper()
 	conn := connectViaSOCKS(t, socksAddr, echoAddr)

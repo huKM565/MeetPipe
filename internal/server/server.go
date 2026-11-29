@@ -81,6 +81,8 @@ type Server struct {
 	// teardown or a new session for the ID, retires the peer. Guarded by
 	// sessMu, made on first use. ai-generated: the field (olcrtc#49).
 	retiring map[string]*peerSession
+	// ai-generated: sessions detached from peerSessions but still closing, guarded by sessMu.
+	endingPeers map[*peerSession]struct{}
 	// peerLimitWarn rate-limits the peer-cap warning.
 	peerLimitWarn atomic.Int64
 	peersMu       sync.Mutex
@@ -247,6 +249,7 @@ func Run(ctx context.Context, cfg Config) error {
 		s.access.close()
 	}()
 	if cfg.StatsListen != "" {
+		s.meter.setKeyringRevision(keyringRevision(ring)) // ai-generated: report the startup ring before serving stats.
 		s.serveStats(runCtx, cfg.StatsListen)
 	}
 	// ai-generated: a reload that fails ends the run with its error, whatever
