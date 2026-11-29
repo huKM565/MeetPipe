@@ -16,7 +16,7 @@ on:
 # branch is excluded: its runs are the record of what main did.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/proofkit' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   GO_VERSION: "1.26.x"
@@ -131,7 +131,7 @@ jobs:
         with:
           submodules: recursive
           # The whole history, so the step below can see what this branch
-          # changed against proofkit.
+          # changed against main.
           fetch-depth: 0
 
       # The live gate holds the real rooms for most of an hour and only one
@@ -142,22 +142,22 @@ jobs:
       #
       # Conservative on purpose: anything under internal/gate is engine
       # behaviour as far as the gate is concerned, and only Go tests, Markdown
-      # and the docs tree are ever skipped. proofkit itself always runs.
+      # and the docs tree are ever skipped. main itself always runs.
       #
       # ai-generated: the whole step.
       - name: Decide whether the live gate can tell this branch anything
         id: scope
         run: |
           set -euo pipefail
-          if [ "$GITHUB_REF" = "refs/heads/proofkit" ]; then
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
             echo 'live=true' >> "$GITHUB_OUTPUT"
-            echo 'The live gate runs: this is proofkit.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'The live gate runs: this is main.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          base=$(git merge-base origin/proofkit HEAD 2>/dev/null || true)
+          base=$(git merge-base origin/main HEAD 2>/dev/null || true)
           if [ -z "$base" ]; then
             echo 'live=true' >> "$GITHUB_OUTPUT"
-            echo 'The live gate runs: this branch has no common history with proofkit.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'The live gate runs: this branch has no common history with main.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           changed=$(git diff --name-only "$base" HEAD)
