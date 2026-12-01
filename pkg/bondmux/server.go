@@ -48,15 +48,15 @@ type serverUDPSock struct {
 }
 
 type Server struct {
-	cfg      ServerConfig
-	uuids    [][16]byte
-	egress   *egressDialer
-	ln       net.Listener
-	ctx      context.Context
-	cancel   context.CancelFunc
-	closed   atomic.Bool
-	logf     func(string, ...any)
-	udpSem   chan struct{}
+	cfg    ServerConfig
+	uuids  [][16]byte
+	egress *egressDialer
+	ln     net.Listener
+	ctx    context.Context
+	cancel context.CancelFunc
+	closed atomic.Bool
+	logf   func(string, ...any)
+	udpSem chan struct{}
 
 	mu       sync.Mutex
 	sessions map[[16]byte]*serverSession
@@ -348,7 +348,8 @@ func (s *Server) readServerUDP(ss *serverSession, flowID uint32, sock *serverUDP
 		_ = sock.conn.SetReadDeadline(time.Now().Add(defaultUDPIdle))
 		n, addr, err := sock.conn.ReadFromUDP(buf)
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
 				if time.Since(time.Unix(0, sock.lastUsed.Load())) >= defaultUDPIdle {
 					return
 				}

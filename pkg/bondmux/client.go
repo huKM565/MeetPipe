@@ -50,9 +50,14 @@ type Client struct {
 	pipeSeq     atomic.Uint32
 	clockOffset atomic.Int64
 
-	udpMu     sync.RWMutex
-	udpFlows  map[uint32]*udpFlow
-	nextFlow  atomic.Uint32
+	udpMu    sync.RWMutex
+	udpFlows map[uint32]*udpFlow
+	nextFlow atomic.Uint32
+
+	standbyMu    sync.Mutex
+	allowedPorts map[int]struct{}
+	standbyCh    chan struct{}
+	roomConns    map[int]net.Conn
 
 	diagMu sync.Mutex
 	diag   []string
@@ -91,6 +96,8 @@ func StartClient(parent context.Context, cfg ClientConfig) (*Client, error) {
 		ctx:       ctx,
 		cancel:    cancel,
 		udpFlows:  make(map[uint32]*udpFlow),
+		standbyCh: make(chan struct{}),
+		roomConns: make(map[int]net.Conn),
 	}
 	c.sess = newSession(ctx, sid, false, cfg.ChunkSize, cfg.StreamWindow, cfg.SessionWindow, cfg.MaxStreams, c.logf)
 	c.sess.onUDP = c.handleServerUDP
@@ -177,6 +184,63 @@ func (c *Client) ActivePipes() int {
 	return c.sess.ActivePipes()
 }
 
+func (c *Client) SetActiveRoomPorts(ports []int) {
+	var allowed map[int]struct{}
+	if len(ports) > 0 {
+		allowed = make(map[int]struct{}, len(ports))
+		for _, p := range ports {
+			allowed[p] = struct{}{}
+		}
+	}
+	c.standbyMu.Lock()
+	c.allowedPorts = allowed
+	var toClose []net.Conn
+	if allowed != nil {
+		for port, conn := range c.roomConns {
+			if _, ok := allowed[port]; !ok {
+				toClose = append(toClose, conn)
+				delete(c.roomConns, port)
+			}
+		}
+	}
+	close(c.standbyCh)
+	c.standbyCh = make(chan struct{})
+	c.standbyMu.Unlock()
+	for _, conn := range toClose {
+		_ = conn.Close()
+	}
+}
+
+func (c *Client) roomStandbyWait(port int) (<-chan struct{}, bool) {
+	c.standbyMu.Lock()
+	defer c.standbyMu.Unlock()
+	if c.allowedPorts == nil {
+		return c.standbyCh, true
+	}
+	_, ok := c.allowedPorts[port]
+	return c.standbyCh, ok
+}
+
+func (c *Client) trackRoomConn(port int, conn net.Conn) bool {
+	c.standbyMu.Lock()
+	defer c.standbyMu.Unlock()
+	if c.allowedPorts != nil {
+		if _, ok := c.allowedPorts[port]; !ok {
+			return false
+		}
+	}
+	c.roomConns[port] = conn
+	return true
+}
+
+func (c *Client) untrackRoomConn(port int, conn net.Conn) {
+	c.standbyMu.Lock()
+	if c.roomConns[port] == conn {
+		delete(c.roomConns, port)
+	}
+	c.standbyMu.Unlock()
+}
+
 func (c *Client) IsRunning() bool {
 	return c.running.Load()
 }
@@ -231,6 +295,15 @@ func (c *Client) roomLoop(
 	}
 
 	for c.ctx.Err() == nil {
+		if waitCh, ok := c.roomStandbyWait(roomPort); !ok {
+			backoff = 200 * time.Millisecond
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-waitCh:
+				continue
+			}
+		}
 		conn, pipeID, err := c.dialRoomPipe(roomPort, false)
 		if errors.Is(err, ErrClockSkew) {
 			// Single automatic retry with corrected server clock offset
@@ -244,21 +317,34 @@ func (c *Client) roomLoop(
 				c.logf("bondmux room :%d %v", roomPort, err)
 				recordInitialHandshakeFailure(err)
 			}
+			waitCh, allowed := c.roomStandbyWait(roomPort)
+			if !allowed {
+				continue
+			}
 			t := time.NewTimer(backoff)
 			select {
 			case <-c.ctx.Done():
 				t.Stop()
 				return
+			case <-waitCh:
+				t.Stop()
+				backoff = 200 * time.Millisecond
+				continue
 			case <-t.C:
 			}
 			backoff = min(backoff*2, 3*time.Second)
 			continue
 		}
 
+		if !c.trackRoomConn(roomPort, conn) {
+			_ = conn.Close()
+			continue
+		}
 		backoff = 200 * time.Millisecond
 		firstAttemptDone = true
 		readyOnce.Do(func() { close(readyCh) })
 		c.sess.AttachPipe(pipeID, conn, nil)
+		c.untrackRoomConn(roomPort, conn)
 	}
 }
 

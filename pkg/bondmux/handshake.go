@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	HandshakeSize        = 62
-	HandshakeVersion     = 0x01
+	HandshakeSize         = 62
+	HandshakeVersion      = 0x01
 	StatusOK         byte = 0x00
 	StatusAuthFail   byte = 0x01
 	StatusClockSkew  byte = 0x02
@@ -74,12 +74,12 @@ func ClientHandshakeWithClock(
 	copy(msg[30:62], sum[:])
 
 	if _, err := conn.Write(msg[:]); err != nil {
-		return fmt.Errorf("%w: write: %v", ErrBadHandshake, err)
+		return fmt.Errorf("%w: write: %w", ErrBadHandshake, err)
 	}
 
 	var resp [2]byte
 	if _, err := io.ReadFull(conn, resp[:]); err != nil {
-		return fmt.Errorf("%w: read: %v", ErrBadHandshake, err)
+		return fmt.Errorf("%w: read: %w", ErrBadHandshake, err)
 	}
 	if resp[0] != HandshakeVersion {
 		return fmt.Errorf("%w: unsupported version %d", ErrBadHandshake, resp[0])
@@ -119,7 +119,7 @@ func ServerHandshake(
 
 	var rest [HandshakeSize - 4]byte
 	if _, err := io.ReadFull(r, rest[:]); err != nil {
-		return [16]byte{}, 0, true, nil, fmt.Errorf("%w: %v", ErrBadHandshake, err)
+		return [16]byte{}, 0, true, nil, fmt.Errorf("%w: %w", ErrBadHandshake, err)
 	}
 
 	var full [HandshakeSize]byte

@@ -2,8 +2,8 @@ package bondmux
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -12,21 +12,23 @@ import (
 )
 
 const (
-	ackFlushInterval       = 10 * time.Millisecond
-	ackBatchTrigger        = 4
-	pingInterval           = 2 * time.Second
-	pipeIdleTimeout        = 12 * time.Second
-	rescueTickInterval     = 100 * time.Millisecond
-	windowRefreshInterval  = 250 * time.Millisecond
-	zeroPipeStreamWait     = 15 * time.Second
-	openStreamTimeout      = 15 * time.Second
+	ackFlushInterval      = 10 * time.Millisecond
+	ackBatchTrigger       = 4
+	pingInterval          = 2 * time.Second
+	idlePingInterval      = 6 * time.Second
+	udpIdleGrace          = 10 * time.Second
+	pipeIdleTimeout       = 12 * time.Second
+	rescueTickInterval    = 100 * time.Millisecond
+	windowRefreshInterval = 250 * time.Millisecond
+	zeroPipeStreamWait    = 15 * time.Second
+	openStreamTimeout     = 15 * time.Second
 )
 
 var (
-	ErrSessionClosed   = errors.New("bondmux: session closed")
-	ErrStreamReset     = errors.New("bondmux: stream reset")
-	ErrMaxStreams      = errors.New("bondmux: max concurrent streams reached")
-	ErrNoPipes         = errors.New("bondmux: no healthy pipes available")
+	ErrSessionClosed = errors.New("bondmux: session closed")
+	ErrStreamReset   = errors.New("bondmux: stream reset")
+	ErrMaxStreams    = errors.New("bondmux: max concurrent streams reached")
+	ErrNoPipes       = errors.New("bondmux: no healthy pipes available")
 )
 
 type pingEntry struct {
@@ -64,10 +66,14 @@ type Session struct {
 	pings    map[uint64]pingEntry
 	pipeLast sync.Map // map[uint16]int64 (unix nano)
 
-	udpPipeMu sync.Mutex
-	udpPipes  map[uint32]uint16
+	udpPipeMu       sync.Mutex
+	udpPipes        map[uint32]uint16
+	lastUDPActivity atomic.Int64
 
-	schedWake chan struct{}
+	schedWake  chan struct{}
+	rescueWake chan struct{}
+	streamWake chan struct{}
+	pipeWake   chan struct{}
 
 	onOpenTCP func(stream *muxStream, dst TargetAddr)
 	onUDP     func(flowID uint32, dst TargetAddr, data []byte)
@@ -115,6 +121,9 @@ func newSession(
 		pings:         make(map[uint64]pingEntry),
 		udpPipes:      make(map[uint32]uint16),
 		schedWake:     make(chan struct{}, 1),
+		rescueWake:    make(chan struct{}, 1),
+		streamWake:    make(chan struct{}, 1),
+		pipeWake:      make(chan struct{}, 1),
 	}
 	if !isServer {
 		s.nextStreamID.Store(1)
@@ -161,6 +170,81 @@ func (s *Session) wakeSched() {
 	}
 }
 
+func (s *Session) wakeAck() {
+	select {
+	case s.ackWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Session) wakeRescue() {
+	select {
+	case s.rescueWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Session) wakeStreams() {
+	select {
+	case s.streamWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Session) wakePipes() {
+	select {
+	case s.pipeWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Session) trackInFlight(chunkID uint32, f Frame, pipeID uint16, now time.Time) {
+	if s.sched.TrackInFlight(chunkID, f, pipeID, now) {
+		s.wakeRescue()
+	}
+}
+
+func (s *Session) trackRetransmit(item InFlightFrame, newPipeID uint16, now time.Time) {
+	if s.sched.TrackRetransmit(item, newPipeID, now) {
+		s.wakeRescue()
+	}
+}
+
+func (s *Session) streamCount() int {
+	s.streamsMu.RLock()
+	n := len(s.streams)
+	s.streamsMu.RUnlock()
+	return n
+}
+
+func (s *Session) pendingAckCount() int {
+	s.ackMu.Lock()
+	n := len(s.pendingAcks)
+	s.ackMu.Unlock()
+	return n
+}
+
+func (s *Session) hasRecentUDP(now time.Time) bool {
+	last := s.lastUDPActivity.Load()
+	return last != 0 && now.Sub(time.Unix(0, last)) < udpIdleGrace
+}
+
+func (s *Session) nextPingInterval(now time.Time) time.Duration {
+	if s.streamCount() > 0 || s.sched.InFlightCount() > 0 || s.sched.HasUnsampledPipe() || s.hasRecentUDP(now) {
+		return pingInterval
+	}
+	return idlePingInterval
+}
+
+func stopTimer(t *time.Timer) {
+	if t != nil && !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
+
 func (s *Session) AttachPipe(pipeID uint16, conn net.Conn, onClosed func()) {
 	if s.closed.Load() {
 		_ = conn.Close()
@@ -179,6 +263,7 @@ func (s *Session) AttachPipe(pipeID uint16, conn net.Conn, onClosed func()) {
 	p.Writer = pw
 	s.pipeLast.Store(pipeID, time.Now().UnixNano())
 	s.sched.RegisterPipe(p)
+	s.wakePipes()
 	s.wakeSched()
 
 	// Refresh stream windows after pipe topology change
@@ -267,8 +352,12 @@ func (s *Session) handleFrame(pipeID uint16, f Frame) {
 			peerWin = DefaultStreamWindowMobile
 		}
 		st := newMuxStream(s, f.StreamID, peerWin)
+		wasEmpty := len(s.streams) == 0
 		s.streams[f.StreamID] = st
 		s.streamsMu.Unlock()
+		if wasEmpty {
+			s.wakeStreams()
+		}
 		go s.onOpenTCP(st, dst)
 	case FrameOpenOK:
 		s.queueAck(f.ChunkID)
@@ -330,6 +419,7 @@ func (s *Session) handleFrame(pipeID uint16, f Frame) {
 			st.abort(ErrStreamReset)
 		}
 	case FrameUDPPkt:
+		s.lastUDPActivity.Store(time.Now().UnixNano())
 		if s.onUDP == nil {
 			return
 		}
@@ -355,28 +445,51 @@ func (s *Session) queueAck(chunkID uint32) {
 		return
 	}
 	s.ackMu.Lock()
+	wasEmpty := len(s.pendingAcks) == 0
 	s.pendingAcks = append(s.pendingAcks, chunkID)
-	shouldWake := len(s.pendingAcks) >= ackBatchTrigger
+	batchReady := len(s.pendingAcks) >= ackBatchTrigger
 	s.ackMu.Unlock()
-	if shouldWake {
-		select {
-		case s.ackWake <- struct{}{}:
-		default:
-		}
+	if wasEmpty || batchReady {
+		s.wakeAck()
 	}
 }
 
 func (s *Session) ackLoop() {
-	ticker := time.NewTicker(ackFlushInterval)
-	defer ticker.Stop()
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	clearTimer := func() {
+		stopTimer(timer)
+		timer = nil
+		timerC = nil
+	}
+	defer clearTimer()
+
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-s.ackWake:
-		case <-ticker.C:
+			pending := s.pendingAckCount()
+			if pending >= ackBatchTrigger {
+				clearTimer()
+				s.flushAcks()
+				if s.pendingAckCount() > 0 {
+					timer = time.NewTimer(ackFlushInterval)
+					timerC = timer.C
+				}
+			} else if pending > 0 && timer == nil {
+				timer = time.NewTimer(ackFlushInterval)
+				timerC = timer.C
+			}
+		case <-timerC:
+			timer = nil
+			timerC = nil
+			s.flushAcks()
+			if s.pendingAckCount() > 0 {
+				timer = time.NewTimer(ackFlushInterval)
+				timerC = timer.C
+			}
 		}
-		s.flushAcks()
 	}
 }
 
@@ -404,51 +517,105 @@ func (s *Session) flushAcks() {
 }
 
 func (s *Session) pingLoop() {
-	ticker := time.NewTicker(pingInterval)
-	defer ticker.Stop()
+	var lastPing time.Time
 	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case now := <-ticker.C:
-			pipes := s.sched.PipesSnapshot()
-			for _, p := range pipes {
-				if lastNano, ok := s.pipeLast.Load(p.ID); ok {
-					if now.Sub(time.Unix(0, lastNano.(int64))) > pipeIdleTimeout {
-						if p.Writer != nil {
-							p.Writer.Close()
-						}
-						continue
-					}
-				}
-				nonce := s.nextNonce.Add(1)
-				s.pingMu.Lock()
-				s.pings[nonce] = pingEntry{pipeID: p.ID, sentAt: now}
-				// Prune stale ping entries
-				if len(s.pings) > 1024 {
-					for k, v := range s.pings {
-						if now.Sub(v.sentAt) > 15*time.Second {
-							delete(s.pings, k)
-						}
-					}
-				}
-				s.pingMu.Unlock()
+		if s.sched.PipeCount() == 0 {
+			lastPing = time.Time{}
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-s.pipeWake:
+				continue
+			}
+		}
+		now := time.Now()
+		interval := s.nextPingInterval(now)
+		wait := interval
+		if !lastPing.IsZero() {
+			elapsed := now.Sub(lastPing)
+			if elapsed >= interval {
+				wait = 0
+			} else {
+				wait = interval - elapsed
+			}
+		}
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-s.ctx.Done():
+				stopTimer(timer)
+				return
+			case <-s.pipeWake:
+				stopTimer(timer)
+				continue
+			case <-timer.C:
+			}
+		}
+		now = time.Now()
+		lastPing = now
+		s.sendPings(now)
+	}
+}
+
+func (s *Session) sendPings(now time.Time) {
+	pipes := s.sched.PipesSnapshot()
+	for _, p := range pipes {
+		if lastNano, ok := s.pipeLast.Load(p.ID); ok {
+			if now.Sub(time.Unix(0, lastNano.(int64))) > pipeIdleTimeout {
 				if p.Writer != nil {
-					_ = p.Writer.TryEnqueueCtrl(Frame{Type: FramePing, Offset: nonce})
+					p.Writer.Close()
+				}
+				continue
+			}
+		}
+		nonce := s.nextNonce.Add(1)
+		s.pingMu.Lock()
+		s.pings[nonce] = pingEntry{pipeID: p.ID, sentAt: now}
+		if len(s.pings) > 1024 {
+			for k, v := range s.pings {
+				if now.Sub(v.sentAt) > 15*time.Second {
+					delete(s.pings, k)
 				}
 			}
+		}
+		s.pingMu.Unlock()
+		if p.Writer != nil {
+			_ = p.Writer.TryEnqueueCtrl(Frame{Type: FramePing, Offset: nonce})
 		}
 	}
 }
 
 func (s *Session) rescueLoop() {
-	ticker := time.NewTicker(rescueTickInterval)
-	defer ticker.Stop()
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	clearTimer := func() {
+		stopTimer(timer)
+		timer = nil
+		timerC = nil
+	}
+	defer clearTimer()
+
 	for {
+		if s.sched.InFlightCount() == 0 {
+			clearTimer()
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-s.rescueWake:
+				continue
+			}
+		}
+		if timer == nil {
+			timer = time.NewTimer(rescueTickInterval)
+			timerC = timer.C
+		}
 		select {
 		case <-s.ctx.Done():
 			return
-		case now := <-ticker.C:
+		case <-s.rescueWake:
+		case now := <-timerC:
+			timer = nil
+			timerC = nil
 			expired := s.sched.RescueExpired(now)
 			if len(expired) > 0 {
 				s.requeueFrames(expired, 0)
@@ -458,13 +625,36 @@ func (s *Session) rescueLoop() {
 }
 
 func (s *Session) windowRefreshLoop() {
-	ticker := time.NewTicker(windowRefreshInterval)
-	defer ticker.Stop()
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	clearTimer := func() {
+		stopTimer(timer)
+		timer = nil
+		timerC = nil
+	}
+	defer clearTimer()
+
 	for {
+		if s.streamCount() == 0 {
+			clearTimer()
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-s.streamWake:
+				continue
+			}
+		}
+		if timer == nil {
+			timer = time.NewTimer(windowRefreshInterval)
+			timerC = timer.C
+		}
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-s.streamWake:
+		case <-timerC:
+			timer = nil
+			timerC = nil
 			s.refreshAllWindows()
 		}
 	}
@@ -496,7 +686,7 @@ func (s *Session) requeueFrames(frames []InFlightFrame, deadPipeID uint16) {
 			if item.Retries > 0 {
 				item.Retries--
 			}
-			s.sched.TrackRetransmit(item, 0, now)
+			s.trackRetransmit(item, 0, now)
 			continue
 		}
 		if item.Retries > maxChunkRetries {
@@ -513,18 +703,18 @@ func (s *Session) requeueFrames(frames []InFlightFrame, deadPipeID uint16) {
 			p, ok = s.sched.FastestPipe()
 		}
 		if !ok || p.Writer == nil {
-			s.sched.TrackRetransmit(item, 0, now)
+			s.trackRetransmit(item, 0, now)
 			continue
 		}
 		if !p.Writer.TryEnqueue(item.Frame) {
 			if alt, aok := s.sched.PickPipeExcluding(item.Size, p.ID, true); aok && alt.Writer != nil && alt.Writer.TryEnqueue(item.Frame) {
-				s.sched.TrackRetransmit(item, alt.ID, now)
+				s.trackRetransmit(item, alt.ID, now)
 				continue
 			}
-			s.sched.TrackRetransmit(item, 0, now)
+			s.trackRetransmit(item, 0, now)
 			continue
 		}
-		s.sched.TrackRetransmit(item, p.ID, now)
+		s.trackRetransmit(item, p.ID, now)
 	}
 }
 
@@ -562,7 +752,7 @@ func (s *Session) sendReliable(ctx context.Context, f Frame) error {
 		}
 		if ok && p.Writer != nil {
 			zeroSince = time.Time{}
-			s.sched.TrackInFlight(f.ChunkID, f, p.ID, time.Now())
+			s.trackInFlight(f.ChunkID, f, p.ID, time.Now())
 			if err := p.Writer.Enqueue(f); err != nil {
 				// Pipe closed concurrently; rescue immediately
 				s.sched.OnAck(f.ChunkID, time.Now())
@@ -631,6 +821,7 @@ func (s *Session) SendUDP(flowID uint32, dst TargetAddr, data []byte) error {
 	if err != nil {
 		return err
 	}
+	s.lastUDPActivity.Store(time.Now().UnixNano())
 	f := Frame{
 		Type:     FrameUDPPkt,
 		StreamID: flowID,
@@ -662,8 +853,12 @@ func (s *Session) OpenTCP(ctx context.Context, dst TargetAddr) (*muxStream, erro
 		s.streamsMu.Unlock()
 		return nil, ErrMaxStreams
 	}
+	wasEmpty := len(s.streams) == 0
 	s.streams[id] = st
 	s.streamsMu.Unlock()
+	if wasEmpty {
+		s.wakeStreams()
+	}
 
 	openCtx, cancel := context.WithTimeout(ctx, openStreamTimeout)
 	defer cancel()
@@ -1031,5 +1226,5 @@ func bridgeStreamAndTCP(stream *muxStream, conn net.Conn) {
 }
 
 func formatSessionID(id [16]byte) string {
-	return fmt.Sprintf("%x", id[:4])
+	return hex.EncodeToString(id[:4])
 }

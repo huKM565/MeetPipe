@@ -226,3 +226,22 @@ func (r *BondMuxRuntime) Diagnostics() string {
 	}
 	return lastErr
 }
+
+func (r *BondMuxRuntime) SetActiveRoomPortsCSV(csv string) error {
+	trimmed := strings.TrimSpace(csv)
+	var ports []int
+	if trimmed != "" {
+		var err error
+		ports, err = parsePortsCSV(trimmed)
+		if err != nil {
+			return err
+		}
+	}
+	r.mu.Lock()
+	cli := r.client
+	r.mu.Unlock()
+	if cli != nil {
+		cli.SetActiveRoomPorts(ports)
+	}
+	return nil
+}

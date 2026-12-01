@@ -9,7 +9,7 @@ import (
 
 // occupancyPollInterval is how often a live Jitsi session reads its MUC roster.
 // ai-generated: the room occupancy reporter and watcher in this file.
-const occupancyPollInterval = 2 * time.Second
+const occupancyPollInterval = 15 * time.Second
 
 type occupancyReporter struct {
 	mu       sync.Mutex

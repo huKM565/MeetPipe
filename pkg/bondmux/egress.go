@@ -12,10 +12,10 @@ import (
 )
 
 const (
-	dnsCacheTTL         = 30 * time.Second
-	dnsCacheMaxEntries  = 1024
-	happyEyeballsDelay  = 250 * time.Millisecond
-	maxDialCandidates   = 4
+	dnsCacheTTL        = 30 * time.Second
+	dnsCacheMaxEntries = 1024
+	happyEyeballsDelay = 250 * time.Millisecond
+	maxDialCandidates  = 4
 )
 
 type dnsCacheEntry struct {
@@ -146,7 +146,7 @@ func (d *egressDialer) resolve(ctx context.Context, dst TargetAddr) ([]netip.Add
 		var err error
 		addrs, err = d.lookupIP(ctx, dst.Host)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrResolveTarget, err)
+			return nil, fmt.Errorf("%w: %w", ErrResolveTarget, err)
 		}
 	} else {
 		res := d.resolver
@@ -155,7 +155,7 @@ func (d *egressDialer) resolve(ctx context.Context, dst TargetAddr) ([]netip.Add
 		}
 		ips, err := res.LookupIPAddr(ctx, dst.Host)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrResolveTarget, err)
+			return nil, fmt.Errorf("%w: %w", ErrResolveTarget, err)
 		}
 		for _, ip := range ips {
 			if a, ok := netip.AddrFromSlice(ip.IP); ok {
@@ -179,7 +179,7 @@ func (d *egressDialer) filter(addrs []netip.Addr) ([]netip.Addr, error) {
 	v6 := make([]netip.Addr, 0, len(addrs))
 	for _, a := range addrs {
 		u := a.Unmap()
-		if isBlockedAddr(u) && !(d.allowLoopback && u.IsLoopback()) {
+		if isBlockedAddr(u) && (!d.allowLoopback || !u.IsLoopback()) {
 			return nil, ErrBlockedTarget
 		}
 		if u.Is4() {

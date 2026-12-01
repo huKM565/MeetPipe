@@ -28,7 +28,7 @@ var vp8Keepalive = []byte{ //nolint:gochecknoglobals // wire protocol constant
 // rtpKeepalive sends genuine RTP because empty RTCP reports do not refresh
 // JVB endpoint activity on TURN/SCTP paths.
 func (s *Session) rtpKeepalive(pcCtx context.Context, track *webrtc.TrackLocalStaticSample) {
-	const interval = time.Second
+	const interval = 5 * time.Second
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	sample := media.Sample{Data: vp8Keepalive, Duration: interval}

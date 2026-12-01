@@ -245,7 +245,7 @@ func DecodeAck(b []byte) ([]uint32, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	ids := make([]uint32, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		ids[i] = binary.BigEndian.Uint32(b[2+4*i : 6+4*i])
 	}
 	return ids, nil

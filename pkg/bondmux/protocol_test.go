@@ -253,7 +253,7 @@ func TestSchedulerShufflesFastPipesAndAvoidsSlowPipe(t *testing.T) {
 	sched.RegisterPipe(p3)
 
 	counts := map[uint16]int{}
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		p, ok := sched.PickPipe(DefaultChunkSize)
 		if !ok {
 			t.Fatalf("PickPipe returned false on iter %d", i)
@@ -371,7 +371,7 @@ func TestSchedulerPickUDPPipePinsFlowAndFailsOver(t *testing.T) {
 	if !ok {
 		t.Fatalf("PickUDPPipe returned false")
 	}
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		next, ok := sched.PickUDPPipe(42, first.ID)
 		if !ok || next.ID != first.ID {
 			t.Fatalf("expected flow 42 pinned to pipe %d, got %v", first.ID, next)

@@ -387,7 +387,7 @@ func TestHalfCloseAndLostOpenRetransmit(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	reqData := bytes.Repeat([]byte("REQ!"), 32*1024) // 128 KiB
+	reqData := bytes.Repeat([]byte("REQ!"), 32*1024)  // 128 KiB
 	respData := bytes.Repeat([]byte("RESP"), 64*1024) // 256 KiB
 
 	targetLn, err := net.Listen("tcp", "127.0.0.1:0")

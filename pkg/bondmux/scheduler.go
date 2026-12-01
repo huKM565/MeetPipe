@@ -122,6 +122,23 @@ func (s *Scheduler) PipeCount() int {
 	return len(s.pipes)
 }
 
+func (s *Scheduler) InFlightCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.inFlight)
+}
+
+func (s *Scheduler) HasUnsampledPipe() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.pipes {
+		if !p.closed && !p.hasSamples {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Scheduler) PipesSnapshot() []*Pipe {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -298,9 +315,10 @@ func (s *Scheduler) UpdatePipeRTT(pipeID uint16, rtt time.Duration) {
 	s.adaptCapLocked(p)
 }
 
-func (s *Scheduler) TrackInFlight(chunkID uint32, f Frame, pipeID uint16, now time.Time) {
+func (s *Scheduler) TrackInFlight(chunkID uint32, f Frame, pipeID uint16, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	wasEmpty := len(s.inFlight) == 0
 	size := HeaderSize + len(f.Payload)
 	if old, ok := s.inFlight[chunkID]; ok {
 		if p, pok := s.pipes[old.PipeID]; pok {
@@ -318,17 +336,20 @@ func (s *Scheduler) TrackInFlight(chunkID uint32, f Frame, pipeID uint16, now ti
 	if p, ok := s.pipes[pipeID]; ok {
 		p.inFlightBytes += int64(size)
 	}
+	return wasEmpty
 }
 
-func (s *Scheduler) TrackRetransmit(item InFlightFrame, newPipeID uint16, now time.Time) {
+func (s *Scheduler) TrackRetransmit(item InFlightFrame, newPipeID uint16, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	wasEmpty := len(s.inFlight) == 0
 	item.PipeID = newPipeID
 	item.SentAt = now
 	s.inFlight[item.ChunkID] = &item
 	if p, ok := s.pipes[newPipeID]; ok {
 		p.inFlightBytes += int64(item.Size)
 	}
+	return wasEmpty
 }
 
 func (s *Scheduler) OnAck(chunkID uint32, now time.Time) bool {
