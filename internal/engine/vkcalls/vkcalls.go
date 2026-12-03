@@ -60,10 +60,11 @@ func referenceCapabilities() map[string]any {
 // rides the video track (the videochannel transport on top); the SFU bridges
 // no arbitrary data channel, so Send reports unsupported.
 type Session struct {
-	cfg      engine.Config
-	endpoint string
-	peerID   string
-	iceJSON  string
+	cfg           engine.Config
+	endpoint      string
+	peerID        string
+	participantID string
+	iceJSON       string
 
 	video engine.VideoTrackState
 
@@ -113,7 +114,7 @@ func New(_ context.Context, cfg engine.Config) (engine.Session, error) {
 	}
 	s := &Session{
 		cfg: cfg, endpoint: cfg.URL,
-		peerID: cfg.Extra["peer_id_hint"], iceJSON: cfg.Extra["ice_servers"],
+		peerID: cfg.Extra["peer_id_hint"], participantID: cfg.Extra["participant_id"], iceJSON: cfg.Extra["ice_servers"],
 		closeCh: make(chan struct{}),
 	}
 	s.Configure(engine.ReconnectorConfig{
@@ -150,6 +151,7 @@ func (s *Session) Connect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	signal.setSelfIfEmpty(s.participantID)
 	connection, err := s.waitConnected(ctx, signal)
 	if err != nil {
 		signal.close()
@@ -719,6 +721,7 @@ func (s *Session) reconnect(ctx context.Context) error {
 		s.mu.Lock()
 		s.endpoint = creds.URL
 		s.peerID = creds.Extra["peer_id_hint"]
+		s.participantID = creds.Extra["participant_id"]
 		s.iceJSON = creds.Extra["ice_servers"]
 		s.mu.Unlock()
 	}

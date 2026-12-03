@@ -161,9 +161,6 @@ func TestIssueValidations(t *testing.T) {
 	if _, err := f.provider().Issue(context.Background(), auth.Config{}); err == nil {
 		t.Fatal("missing room url accepted")
 	}
-	if _, err := f.provider().Issue(context.Background(), auth.Config{RoomURL: testRoom, Token: "acc"}); err == nil {
-		t.Fatal("account token accepted for guest issue")
-	}
 	for _, bad := range []string{
 		"https://evil.example/call/join/x", "https://vk.ru/call/join/x/extra",
 		"https://user@vk.ru/call/join/x", "https://vk.ru:8443/call/join/x",
@@ -235,5 +232,158 @@ func TestCreateRoom(t *testing.T) {
 	_, err = f.provider().CreateRoom(context.Background(), auth.Config{Token: "org-token"})
 	if !errors.Is(err, ErrCreationUnknown) {
 		t.Fatalf("lost response must be creation_unknown, got %v", err)
+	}
+}
+
+func TestIssueAuthenticatedUserToken(t *testing.T) {
+	f := newFakeVK(t)
+	var gotGroupID string
+	f.apiFn = func(method string, form map[string]string) any {
+		if method == "messages.getCallToken" {
+			gotGroupID = form["group_id"]
+			return map[string]any{"response": map[string]any{"token": "$call-tok", "api_base_url": f.fb.URL}}
+		}
+		return defaultAPIAnswer(method)
+	}
+	var loginSessionData string
+	var joinAnonymToken string
+	f.fbFn = func(method string, form map[string]string) any {
+		switch method {
+		case "auth.anonymLogin":
+			loginSessionData = form["session_data"]
+			return map[string]any{"session_key": "sk-auth", "uid": 575395642716}
+		case "vchat.joinConversationByLink":
+			joinAnonymToken = form["anonymToken"]
+			a := defaultFBAnswer(method).(map[string]any)
+			a["endpoint"] = "wss://videowebrtc.okcdn.ru/ws2?externalUserId=418779211&conversationId=c&peerId=46584250478&token=join-token"
+			return a
+		}
+		return defaultFBAnswer(method)
+	}
+
+	creds, err := f.provider().Issue(context.Background(), auth.Config{RoomURL: testRoom, Token: "vk1.a.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"messages.getCallToken", "auth.anonymLogin", "vchat.joinConversationByLink"}
+	if strings.Join(f.steps, ",") != strings.Join(want, ",") {
+		t.Fatalf("chain order %v, want %v", f.steps, want)
+	}
+	if gotGroupID != "" {
+		t.Fatalf("unexpected group_id: %q", gotGroupID)
+	}
+	if !strings.Contains(loginSessionData, `"version":3`) || !strings.Contains(loginSessionData, `"auth_token":"$call-tok"`) {
+		t.Fatalf("unexpected session_data: %s", loginSessionData)
+	}
+	if joinAnonymToken != "" {
+		t.Fatalf("expected empty anonymToken, got %q", joinAnonymToken)
+	}
+	if creds.Extra[KeyParticipantID] != "575395642716" {
+		t.Fatalf("participant_id = %q, want 575395642716", creds.Extra[KeyParticipantID])
+	}
+}
+
+func TestIssueAuthenticatedGroupToken(t *testing.T) {
+	f := newFakeVK(t)
+	var gotGroupID string
+	var gotAccessToken string
+	var gotPayload string
+	f.apiFn = func(method string, form map[string]string) any {
+		switch method {
+		case "users.get":
+			return map[string]any{"response": []map[string]any{{"id": 418779211}}}
+		case "messages.getCallToken":
+			gotGroupID = form["group_id"]
+			gotAccessToken = form["access_token"]
+			return map[string]any{"response": map[string]any{"token": "$grp-tok", "api_base_url": f.fb.URL}}
+		}
+		return defaultAPIAnswer(method)
+	}
+	f.fbFn = func(method string, form map[string]string) any {
+		switch method {
+		case "auth.anonymLogin":
+			return map[string]any{"session_key": "sk-grp", "uid": "1125900328358034"}
+		case "vchat.joinConversationByLink":
+			gotPayload = form["payload"]
+		}
+		return defaultFBAnswer(method)
+	}
+
+	creds, err := f.provider().Issue(context.Background(), auth.Config{RoomURL: testRoom, Token: "group:224931099:vk1.a.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotGroupID != "-224931099" || gotAccessToken != "vk1.a.test" {
+		t.Fatalf("group_id=%q access_token=%q", gotGroupID, gotAccessToken)
+	}
+	if gotPayload != `{"community_user_id":418779211}` {
+		t.Fatalf("payload = %q", gotPayload)
+	}
+	if creds.Extra[KeyParticipantID] != "1125900328358034" {
+		t.Fatalf("participant_id = %q, want 1125900328358034", creds.Extra[KeyParticipantID])
+	}
+}
+
+func TestIssueDirectCallToken(t *testing.T) {
+	f := newFakeVK(t)
+	var loginSessionData string
+	f.fbFn = func(method string, form map[string]string) any {
+		if method == "auth.anonymLogin" {
+			loginSessionData = form["session_data"]
+			return map[string]any{"session_key": "sk-direct", "uid": 999888777}
+		}
+		return defaultFBAnswer(method)
+	}
+
+	creds, err := f.provider().Issue(context.Background(), auth.Config{RoomURL: testRoom, Token: "$call_tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"auth.anonymLogin", "vchat.joinConversationByLink"}
+	if strings.Join(f.steps, ",") != strings.Join(want, ",") {
+		t.Fatalf("chain order %v, want %v", f.steps, want)
+	}
+	if !strings.Contains(loginSessionData, `"auth_token":"$call_tok"`) {
+		t.Fatalf("unexpected session_data: %s", loginSessionData)
+	}
+	if creds.Extra[KeyParticipantID] != "999888777" {
+		t.Fatalf("participant_id = %q, want 999888777", creds.Extra[KeyParticipantID])
+	}
+	if creds.Extra[KeyAuthMode] != "account" {
+		t.Fatalf("auth_mode = %q, want account", creds.Extra[KeyAuthMode])
+	}
+}
+
+func TestIssueDirectGroupCuidToken(t *testing.T) {
+	f := newFakeVK(t)
+	var loginSessionData string
+	var gotPayload string
+	f.fbFn = func(method string, form map[string]string) any {
+		switch method {
+		case "auth.anonymLogin":
+			loginSessionData = form["session_data"]
+			return map[string]any{"session_key": "sk-cuid", "uid": "1125900328358034"}
+		case "vchat.joinConversationByLink":
+			gotPayload = form["payload"]
+		}
+		return defaultFBAnswer(method)
+	}
+
+	creds, err := f.provider().Issue(context.Background(), auth.Config{RoomURL: testRoom, Token: "cuid:418779211:$grp_tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"auth.anonymLogin", "vchat.joinConversationByLink"}
+	if strings.Join(f.steps, ",") != strings.Join(want, ",") {
+		t.Fatalf("chain order %v, want %v", f.steps, want)
+	}
+	if !strings.Contains(loginSessionData, `"auth_token":"$grp_tok"`) {
+		t.Fatalf("unexpected session_data: %s", loginSessionData)
+	}
+	if gotPayload != `{"community_user_id":418779211}` {
+		t.Fatalf("payload = %q", gotPayload)
+	}
+	if creds.Extra[KeyAuthMode] != "account" {
+		t.Fatalf("auth_mode = %q, want account", creds.Extra[KeyAuthMode])
 	}
 }

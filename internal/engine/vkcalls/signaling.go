@@ -115,7 +115,7 @@ func dialSignaling(ctx context.Context, endpoint string, resolver protect.Lookup
 	dialer.WriteBufferSize = signalingWriteBuffer
 	if parsed, parseErr := url.Parse(target); parseErr == nil {
 		q := parsed.Query()
-		for _, k := range []string{"token", "userId", "conversationId", fieldPeerID} {
+		for _, k := range []string{"token", "userId", "externalUserId", "conversationId", fieldPeerID} {
 			if q.Has(k) {
 				q.Set(k, "<r>")
 			}
@@ -174,6 +174,12 @@ func selfParticipant(endpoint string) string {
 
 // Self returns this session's participant id.
 func (c *signalingClient) Self() string { return c.self }
+
+func (c *signalingClient) setSelfIfEmpty(id string) {
+	if c.self == "" && id != "" {
+		c.self = id
+	}
+}
 
 // Notifications exposes the server frames; the reader drops nothing.
 func (c *signalingClient) Notifications() <-chan notification { return c.notifications }

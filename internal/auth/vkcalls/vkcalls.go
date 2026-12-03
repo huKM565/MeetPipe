@@ -42,11 +42,13 @@ const (
 	fieldLang      = "lang"
 	fieldURLs      = "urls"
 	fieldLink      = "link"
-	stageJoin      = "vchat.joinConversationByLink"
-	stageLogin     = "auth.anonymLogin"
-	stageCallToken = "messages.getAnonymCallToken"
-	stagePreview   = "messages.getCallPreview"
-	stageAnonToken = "auth.getAnonymToken"
+	stageJoin         = "vchat.joinConversationByLink"
+	stageLogin        = "auth.anonymLogin"
+	stageGetCallToken = "messages.getCallToken"
+	stageCallToken    = "messages.getAnonymCallToken"
+	stagePreview      = "messages.getCallPreview"
+	stageAnonToken    = "auth.getAnonymToken"
+	vkUserAPIBase     = "https://api.vk.ru"
 	requestLimit   = 8 << 20
 	requestWait    = 20 * time.Second
 	schemaVersion  = "1"
@@ -119,15 +121,13 @@ const (
 	KeyDeviceIdx     = "device_idx"
 	KeyClientType    = "client_type"
 	KeyP2PForbidden  = "p2p_forbidden"
+	KeyAuthMode      = "auth_mode"
 )
 
-// Issue runs the guest chain for cfg.RoomURL.
+// Issue runs the guest or authenticated chain for cfg.RoomURL.
 func (p Provider) Issue(ctx context.Context, cfg auth.Config) (auth.Credentials, error) {
 	if cfg.RoomURL == "" {
 		return auth.Credentials{}, ErrRoomURLRequired
-	}
-	if cfg.Token != "" {
-		return auth.Credentials{}, ErrTokenUnsupported
 	}
 	link, err := canonicalLink(cfg.RoomURL)
 	if err != nil {
@@ -136,6 +136,10 @@ func (p Provider) Issue(ctx context.Context, cfg auth.Config) (auth.Credentials,
 	client := protect.NewHTTPClient(cfg.Resolver)
 	ctx, cancel := context.WithTimeout(ctx, requestWait)
 	defer cancel()
+
+	if tok := strings.TrimSpace(cfg.Token); tok != "" {
+		return p.issueAuthenticated(ctx, client, link, tok)
+	}
 
 	deviceID := "olcrtc-" + randomToken(16)
 	name := cfg.Name
@@ -256,14 +260,19 @@ func (p Provider) sdkLogin(ctx context.Context, client *http.Client) (sdkSession
 // response yields ErrCreationUnknown, and the caller must not retry the
 // creation blindly (spec section 3).
 func (p Provider) CreateRoom(ctx context.Context, cfg auth.Config) (string, error) {
-	if cfg.Token == "" {
+	rawTok := strings.TrimSpace(cfg.Token)
+	if rawTok == "" {
+		return "", ErrOrganizerRequired
+	}
+	_, accessToken, _, _ := parseAuthToken(rawTok)
+	if accessToken == "" {
 		return "", ErrOrganizerRequired
 	}
 	client := protect.NewHTTPClient(cfg.Resolver)
 	ctx, cancel := context.WithTimeout(ctx, requestWait)
 	defer cancel()
-	body, err := p.raw(ctx, client, p.apiBase()+"/method/calls.start", map[string]string{
-		"access_token": cfg.Token, "v": "5.199",
+	body, err := p.raw(ctx, client, p.userAPIBase()+"/method/calls.start", map[string]string{
+		"access_token": accessToken, "v": "5.199",
 	})
 	if err != nil {
 		// A transport failure after the request may have reached VK leaves
@@ -300,6 +309,173 @@ func (p Provider) apiBase() string {
 		return p.APIBase
 	}
 	return "https://api.vk.me"
+}
+
+func (p Provider) userAPIBase() string {
+	if p.APIBase != "" && p.APIBase != "https://api.vk.me" {
+		return strings.TrimRight(p.APIBase, "/")
+	}
+	return vkUserAPIBase
+}
+
+func parseAuthToken(raw string) (directCallToken, accessToken, groupID string, communityUserID int64) {
+	if strings.HasPrefix(raw, "cuid:") {
+		parts := strings.SplitN(raw, ":", 3)
+		if len(parts) == 3 && parts[1] != "" && parts[2] != "" {
+			if uid, err := strconv.ParseInt(parts[1], 10, 64); err == nil && uid > 0 {
+				return parts[2], "", "", uid
+			}
+		}
+	}
+	if strings.HasPrefix(raw, "$") || strings.HasPrefix(raw, "An_") {
+		return raw, "", "", 0
+	}
+	if strings.HasPrefix(raw, "group:") {
+		parts := strings.SplitN(raw, ":", 3)
+		if len(parts) == 3 && parts[1] != "" && parts[2] != "" {
+			return "", parts[2], "-" + strings.TrimPrefix(parts[1], "-"), 0
+		}
+	}
+	return "", raw, "", 0
+}
+
+func (p Provider) issueAuthenticated(
+	ctx context.Context, client *http.Client, link, rawToken string,
+) (auth.Credentials, error) {
+	directCallToken, accessToken, groupID, communityUserID := parseAuthToken(rawToken)
+	callToken := directCallToken
+	fbBase := p.fbBase()
+
+	if callToken == "" {
+		if groupID != "" {
+			uBody, err := p.raw(ctx, client, p.userAPIBase()+"/method/users.get", map[string]string{
+				"access_token": accessToken,
+				"v":            apiVersion,
+			})
+			if err != nil {
+				return auth.Credentials{}, err
+			}
+			var uResp struct {
+				Response []struct {
+					ID int64 `json:"id"`
+				} `json:"response"`
+			}
+			if err := decodeAPI(uBody, "users.get", &uResp); err != nil {
+				return auth.Credentials{}, err
+			}
+			if len(uResp.Response) == 0 || uResp.Response[0].ID == 0 {
+				return auth.Credentials{}, &GuestAPIError{Stage: "users.get", Kind: "missing_user_id"}
+			}
+			communityUserID = uResp.Response[0].ID
+		}
+		params := map[string]string{
+			"access_token": accessToken,
+			"env":          "production",
+			"v":            apiVersion,
+		}
+		if groupID != "" {
+			params["group_id"] = groupID
+		}
+		body, err := p.raw(ctx, client, p.userAPIBase()+"/method/"+stageGetCallToken, params)
+		if err != nil {
+			return auth.Credentials{}, err
+		}
+		var tokResp struct {
+			Response struct {
+				Token      string `json:"token"`
+				APIBaseURL string `json:"api_base_url"`
+			} `json:"response"`
+		}
+		if err := decodeAPI(body, stageGetCallToken, &tokResp); err != nil {
+			return auth.Credentials{}, err
+		}
+		if tokResp.Response.Token == "" {
+			return auth.Credentials{}, &GuestAPIError{Stage: stageGetCallToken, Kind: "missing_token"}
+		}
+		callToken = tokResp.Response.Token
+		if tokResp.Response.APIBaseURL != "" && (p.FBBase == "" || p.FBBase == fbProdBase) {
+			u := strings.TrimRight(tokResp.Response.APIBaseURL, "/")
+			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+				u = "https://" + u
+			}
+			fbBase = u
+		}
+	}
+
+	sessionPayload := map[string]any{
+		"version":        3,
+		fieldDeviceID:    "olcrtc-sdk-" + randomToken(16),
+		"client_version": sdkClientVer,
+		"client_type":    "SDK_JS",
+		"auth_token":     callToken,
+	}
+	sessionData, marshalErr := json.Marshal(sessionPayload)
+	if marshalErr != nil {
+		return auth.Credentials{}, fmt.Errorf("vkcalls: session data: %w", marshalErr)
+	}
+	loginBody, err := p.raw(ctx, client, fbBase+"/fb.do", map[string]string{
+		"method":          stageLogin,
+		"format":          "JSON",
+		"application_key": sdkAppKey,
+		"session_data":    string(sessionData),
+	})
+	if err != nil {
+		return auth.Credentials{}, err
+	}
+	var loginResp struct {
+		SessionKey string `json:"session_key"`
+		UID        any    `json:"uid"`
+	}
+	if err := decodeAPI(loginBody, stageLogin, &loginResp); err != nil {
+		return auth.Credentials{}, err
+	}
+	if loginResp.SessionKey == "" {
+		return auth.Credentials{}, &GuestAPIError{Stage: stageLogin, Kind: "missing_session_key"}
+	}
+	uidStr, ok := decimalOf(loginResp.UID)
+	if !ok || uidStr == "" {
+		return auth.Credentials{}, &GuestAPIError{Stage: stageLogin, Kind: "missing_uid"}
+	}
+
+	joinParams := map[string]string{
+		"method":          stageJoin,
+		"format":          "JSON",
+		"application_key": sdkAppKey,
+		"joinLink":        linkID(link),
+		"isVideo":         strFalse,
+		"protocolVersion": "5",
+		"session_key":     loginResp.SessionKey,
+	}
+	if communityUserID != 0 {
+		joinParams["payload"] = fmt.Sprintf("{\"community_user_id\":%d}", communityUserID)
+	}
+	joinBody, err := p.raw(ctx, client, fbBase+"/fb.do", joinParams)
+	if err != nil {
+		return auth.Credentials{}, err
+	}
+	var join struct {
+		Endpoint   string `json:"endpoint"`
+		WTEndpoint string `json:"wt_endpoint"`
+		Token      string `json:"token"`
+		ID         string `json:"id"`
+		DeviceIdx  any    `json:"device_idx"`
+		ClientType string `json:"client_type"`
+		P2PForbid  *bool  `json:"p2p_forbidden"`
+		StunServer any    `json:"stun_server"`
+		TurnServer any    `json:"turn_server"`
+	}
+	if err := decodeAPI(joinBody, stageJoin, &join); err != nil {
+		return auth.Credentials{}, err
+	}
+
+	creds, err := credentialsFromJoin(link, uidStr, join.Endpoint, join.Token,
+		join.DeviceIdx, join.ClientType, join.P2PForbid,
+		join.StunServer, join.TurnServer)
+	if err != nil {
+		return auth.Credentials{}, err
+	}
+	creds.Extra[KeyAuthMode] = "account"
+	return creds, nil
 }
 
 func (p Provider) fbBase() string {

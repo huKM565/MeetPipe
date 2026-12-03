@@ -34,7 +34,7 @@ const (
 // guest is closed on the way out: they exist only to raise the room's
 // simultaneous participant count.
 func (s *Session) recruitGuests(ctx context.Context, done <-chan struct{}) {
-	if s.cfg.Refresh == nil {
+	if s.cfg.Refresh == nil || s.cfg.Extra["auth_mode"] == "account" {
 		// Without a credential issuer there is nothing to join with; the
 		// wait stands on its own.
 		return
